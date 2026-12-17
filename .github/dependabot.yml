@@ -4,6 +4,10 @@ updates:
     directory: /backend
     schedule:
       interval: weekly
+    ignore:
+      # OpenCV 5 moves feature detectors and splits calib3d. Stay on 4.x until an alignment pass.
+      - dependency-name: "opencv-python-headless"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: npm
     directory: /frontend
     schedule:
