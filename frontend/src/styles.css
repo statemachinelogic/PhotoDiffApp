@@ -170,6 +170,8 @@ main {
 .report textarea { min-height: 64px; resize: vertical; }
 .downloads, .batch { display: flex; gap: 8px; flex-wrap: wrap; }
 .batch { list-style: none; margin: 0 12px 8px; padding: 0; color: var(--muted); font-size: 13px; }
+.batch button { border: 1px solid transparent; background: transparent; color: inherit; cursor: pointer; text-align: left; padding: 4px 8px; }
+.batch button.on { border-color: var(--accent); color: var(--ink); }
 
 @media (max-width: 980px) {
   .app { height: auto; grid-template-columns: 1fr; grid-template-rows: auto; }

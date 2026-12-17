@@ -17,6 +17,7 @@ export function App() {
   const [alignmentMode, setAlignmentMode] = useState("auto")
   const [highlightStyle, setHighlightStyle] = useState<"wash" | "boxes">("wash")
   const [strength, setStrength] = useState(70)
+  const [maxBatch, setMaxBatch] = useState(4)
   const [extras, setExtras] = useState<File[]>([])
   const [batch, setBatch] = useState<Job[]>([])
   const [notes, setNotes] = useState<Record<number, { status: string; comment: string }>>({})
@@ -35,8 +36,9 @@ export function App() {
 
   const running = job?.status === "queued" || job?.status === "running"
   const result = job && job.status !== "cancelled" ? job.result : null
-  const version = job && result ? `${job.stage}-${result.working_size.width}` : ""
+  const version = job && result ? `${job.id}-${result.preview ? "preview" : "final"}-${result.working_size.width}` : ""
   const aligned = Boolean(result)
+  const canDraw = alignmentMode === "in_place" || Boolean(result)
 
   useEffect(() => {
     jobIdRef.current = job?.id ?? null
@@ -59,8 +61,9 @@ export function App() {
   useEffect(() => {
     fetch("/api/health")
       .then((response) => response.json())
-      .then((body: { default_working?: string }) => {
+      .then((body: { default_working?: string; max_batch?: number }) => {
         if (body.default_working) setWorking(body.default_working)
+        if (body.max_batch) setMaxBatch(body.max_batch)
       })
       .catch(() => undefined)
   }, [])
@@ -123,22 +126,40 @@ export function App() {
   }
 
   function settings(mode = alignmentMode) {
-    return { sensitivity, ignoreLighting, working, allowUnaligned, alignmentMode: mode, noise, edgeTolerance, exclude: excludeRects }
+    const boxes = mode === "in_place" || result ? excludeRects : []
+    return { sensitivity, ignoreLighting, working, allowUnaligned, alignmentMode: mode, noise, edgeTolerance, exclude: boxes }
   }
 
   async function runCompare(mode = alignmentMode) {
-    if (!original || !comparison || running) return
+    if (running) return
+    if (job && job.status === "done" && (!original || !comparison)) {
+      try {
+        const updated = await rerunJob(job.id, settings(mode))
+        setJob(updated)
+        const abort = new AbortController()
+        abortRef.current = abort
+        await follow(job.id, abort)
+      } catch (error) {
+        setNotice(error instanceof Error ? error.message : "Comparison failed.")
+      }
+      return
+    }
+    if (!original || !comparison) return
     if (extras.length && mode === alignmentMode) {
       const previous = jobIdRef.current
       if (previous) void deleteJob(previous)
-      const created = await createBatch(original, [comparison, ...extras], settings(mode))
-      setBatch(created.jobs)
-      setJob(created.jobs[0] ?? null)
-      for (const item of created.jobs) {
-        watchJob(item.id, (current) => {
-          setBatch((prev) => prev.map((entry) => (entry.id === current.id ? current : entry)))
-          if (current.id === created.jobs[0]?.id) setJob(current)
-        })
+      try {
+        const created = await createBatch(original, [comparison, ...extras].slice(0, maxBatch), settings(mode))
+        setBatch(created.jobs)
+        setJob(created.jobs[0] ?? null)
+        for (const item of created.jobs) {
+          watchJob(item.id, (current) => {
+            setBatch((prev) => prev.map((entry) => (entry.id === current.id ? current : entry)))
+            setJob((active) => (active?.id === current.id ? current : active))
+          })
+        }
+      } catch (error) {
+        setNotice(error instanceof Error ? error.message : "Comparison failed.")
       }
       return
     }
@@ -208,6 +229,9 @@ export function App() {
     jobIdRef.current = null
     setOriginal(null)
     setComparison(null)
+    setExtras([])
+    setBatch([])
+    setNotes({})
     setJob(null)
     setExcludeRects([])
     setNotice(null)
@@ -248,7 +272,7 @@ export function App() {
               Cancel
             </button>
           )}
-          <button className="primary" disabled={!original || !comparison || running} onClick={() => void runCompare()}>
+          <button className="primary" disabled={running || !((original && comparison) || job?.status === "done")} onClick={() => void runCompare()}>
             {running ? "Comparing" : "Compare"}
           </button>
         </div>
@@ -268,7 +292,7 @@ export function App() {
           onFile={(file) => chooseComparison(file)}
           onFiles={(files) => {
             chooseComparison(files[0] ?? null)
-            setExtras(files.slice(1))
+            setExtras(files.slice(1, maxBatch))
           }}
         />
         <label className="field">
@@ -301,7 +325,7 @@ export function App() {
         </label>
         <label className="field">
           Alignment
-          <select value={alignmentMode} onChange={(event) => setAlignmentMode(event.target.value)}>
+          <select aria-label="Alignment" value={alignmentMode} onChange={(event) => setAlignmentMode(event.target.value)}>
             <option value="auto">Auto</option>
             <option value="homography">Homography</option>
             <option value="affine">Affine</option>
@@ -311,11 +335,11 @@ export function App() {
         </label>
         <label className="field">
           Edge tolerance {edgeTolerance} px
-          <input type="range" min={0} max={3} value={edgeTolerance} onChange={(event) => setEdgeTolerance(Number(event.target.value))} />
+          <input aria-label={`Edge tolerance ${edgeTolerance} pixels`} type="range" min={0} max={3} value={edgeTolerance} onChange={(event) => setEdgeTolerance(Number(event.target.value))} />
         </label>
         <label className="field">
           Highlight style
-          <select value={highlightStyle} onChange={(event) => setHighlightStyle(event.target.value as "wash" | "boxes")}>
+          <select aria-label="Highlight style" value={highlightStyle} onChange={(event) => setHighlightStyle(event.target.value as "wash" | "boxes")}>
             <option value="wash">Red wash</option>
             <option value="boxes">Boxes only</option>
           </select>
@@ -328,7 +352,7 @@ export function App() {
           Clear photos
         </button>
         <label className="check">
-          <input type="checkbox" checked={excludeMode} onChange={(event) => setExcludeMode(event.target.checked)} />
+          <input type="checkbox" checked={canDraw && excludeMode} disabled={!canDraw} onChange={(event) => setExcludeMode(event.target.checked)} />
           Draw areas to ignore
         </label>
         {excludeRects.length > 0 && (
@@ -346,7 +370,7 @@ export function App() {
             ))}
           </ul>
         )}
-        <p className="hint">Boxes drawn before the first compare are applied after alignment. Ctrl+O original, Ctrl+Shift+O comparison, Ctrl+Enter compare. Arrow keys step through changes.</p>
+        <p className="hint">{canDraw ? "Ignore boxes apply to the photo you are drawing on." : "Ignore boxes wait until the photos are aligned. In place lets you draw before the compare."} Ctrl+O original, Ctrl+Shift+O comparison, Ctrl+Enter compare. Arrow keys step through changes.</p>
       </aside>
       <main>
         <div className="toolbar">
@@ -369,8 +393,10 @@ export function App() {
           <ul className="batch">
             {batch.map((item, index) => (
               <li key={item.id}>
-                Comparison {index + 1}: {item.result?.alignment.message ?? item.status}
-                {item.result ? ` · ${item.result.differences.length} changes` : ""}
+                <button type="button" className={job?.id === item.id ? "on" : ""} aria-label={`Open comparison ${index + 1}`} onClick={() => { setJob(item); setSelectedId(null) }}>
+                  Comparison {index + 1}: {item.result?.alignment.message ?? item.status}
+                  {item.result ? ` · ${item.result.differences.length} changes` : ""}
+                </button>
               </li>
             ))}
           </ul>
@@ -378,7 +404,7 @@ export function App() {
         {result && (
           <div className="alignment-row">
             <p className="alignment">{result.alignment.message}{result.alignment.transform ? ` (${result.alignment.transform})` : ""}{result.preview ? " Preview is showing while the full size finishes." : ""} {typeof result.changed_percent === "number" ? `${Math.round(result.changed_percent * 1000) / 10}% changed.` : ""} {typeof result.ssim === "number" ? `Similarity ${result.ssim.toFixed(3)}.` : ""}</p>
-            <button type="button" disabled={running || !original || !comparison} onClick={() => void runCompare("in_place")}>
+            <button type="button" disabled={running || !((original && comparison) || job?.status === "done")} onClick={() => void runCompare("in_place")}>
               Compare in place
             </button>
           </div>
@@ -402,7 +428,7 @@ export function App() {
             setMode("side")
             setExcludeMode(false)
           }}
-          excludeMode={excludeMode}
+          excludeMode={canDraw && excludeMode}
           excludeSourceUrl={result ? serverComparison : comparisonUrl}
           excludeRects={excludeRects}
           onExcludeRects={(rects) =>
@@ -423,6 +449,7 @@ export function App() {
                   <strong>#{region.id + 1}</strong>
                   <span>{region.width}×{region.height} · {region.score.toFixed(2)}</span>
                   <select
+                    aria-label={`Status for change ${region.id + 1}`}
                     value={notes[region.id]?.status ?? "open"}
                     onClick={(event) => event.stopPropagation()}
                     onChange={(event) => setNotes({ ...notes, [region.id]: { status: event.target.value, comment: notes[region.id]?.comment ?? "" } })}
@@ -431,6 +458,14 @@ export function App() {
                     <option value="confirmed">Confirmed</option>
                     <option value="ignore">Ignore</option>
                   </select>
+                  <input
+                    aria-label={`Comment for change ${region.id + 1}`}
+                    maxLength={300}
+                    placeholder="Comment"
+                    value={notes[region.id]?.comment ?? ""}
+                    onClick={(event) => event.stopPropagation()}
+                    onChange={(event) => setNotes({ ...notes, [region.id]: { status: notes[region.id]?.status ?? "open", comment: event.target.value } })}
+                  />
                 </span>
               </button>
             </li>
@@ -497,6 +532,7 @@ function DropZone({
     >
       <span>{title}</span>
       <strong>{file ? file.name : "Drop a photo or browse"}</strong>
+      <span className="hint">JPEG, PNG, WEBP, BMP, or HEIC</span>
       <input
         ref={inputRef}
         type="file"

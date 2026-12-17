@@ -6,9 +6,11 @@ import json
 import logging
 import os
 import secrets
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,7 +20,7 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.formparsers import MultiPartParser
 
 from photodiff.engine import Settings
-from photodiff.jobs import Busy, JobStore, stats_snapshot
+from photodiff.jobs import FILE_REJECTED, Busy, JobStore, stats_snapshot
 from photodiff.pdf import build_report
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -26,9 +28,26 @@ logger = logging.getLogger("photodiff")
 
 PROFILE = os.environ.get("PHOTODIFF_PROFILE", "local")
 _PUBLIC = PROFILE == "public"
+PUBLIC_ORIGIN = os.environ.get("PHOTODIFF_PUBLIC_ORIGIN", "").strip().rstrip("/")
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "8" if _PUBLIC else "25")) * 1024 * 1024
 MAX_EDGE = int(os.environ.get("MAX_EDGE", "4096" if _PUBLIC else "8192"))
+MAX_BATCH = 3 if _PUBLIC else 4
 DEFAULT_WORKING = "fast" if _PUBLIC else "balanced"
+RATE_LIMIT = 30
+UPLOAD_SLOTS = 2
+_CSP = (
+    "default-src 'self'; img-src 'self' blob: data:; style-src 'self'; script-src 'self'; "
+    "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+)
+_PERMISSIONS = "camera=(), microphone=(), geolocation=()"
+
+
+def require_public_origin(profile: str, origin: str) -> None:
+    if profile == "public" and not origin:
+        raise RuntimeError("PHOTODIFF_PUBLIC_ORIGIN is required when PHOTODIFF_PROFILE=public")
+
+
+require_public_origin(PROFILE, PUBLIC_ORIGIN)
 DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 COOKIE_NAME = "photodiff_session"
 MultiPartParser.spool_max_size = MAX_UPLOAD_BYTES
@@ -50,7 +69,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_methods=["GET", "POST", "DELETE"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type", "Accept"],
 )
 
 
@@ -60,10 +79,8 @@ async def security_headers(request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; img-src 'self' blob: data:; style-src 'self'; script-src 'self'; "
-        "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
-    )
+    response.headers["Content-Security-Policy"] = _CSP
+    response.headers["Permissions-Policy"] = _PERMISSIONS
     if request.url.path.startswith("/api"):
         response.headers["Cache-Control"] = "no-store"
     return response
@@ -71,7 +88,7 @@ async def security_headers(request, call_next):
 
 class ReportNote(BaseModel):
     id: int
-    status: str = "open"
+    status: Literal["open", "confirmed", "ignore"] = "open"
     comment: str = Field(default="", max_length=300)
 
 
@@ -93,13 +110,16 @@ class ExcludeRect(BaseModel):
 
 @app.get("/api/health")
 def health():
-    return {
+    body = {
         "status": "ok",
         "profile": PROFILE,
         "default_working": DEFAULT_WORKING,
         "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
-        "counts": stats_snapshot(),
+        "max_batch": MAX_BATCH,
     }
+    if not _PUBLIC:
+        body["counts"] = stats_snapshot()
+    return body
 
 
 @app.post("/api/jobs", status_code=202)
@@ -118,8 +138,6 @@ async def create_job(
     exclude: str = Form("[]"),
 ):
     _reject_cross_site(request)
-    _limit_ip(request)
-    _reject_huge_request(request)
     chosen = working or DEFAULT_WORKING
     if chosen not in {"fast", "balanced", "full"} or alignment_mode not in {"auto", "homography", "affine", "translation", "in_place"}:
         raise _rejected("The compare settings were not recognized.")
@@ -134,25 +152,15 @@ async def create_job(
     finally:
         await original.close()
         await comparison.close()
-    settings = Settings(
-        sensitivity=min(100, max(0, sensitivity)),
-        ignore_lighting=_flag(ignore_lighting),
-        working=chosen,
-        allow_unaligned=_flag(allow_unaligned),
-        alignment_mode=alignment_mode,
-        noise=min(100, max(0, noise)),
-        edge_tolerance=min(3, max(0, edge_tolerance)),
-        exclude=rectangles,
-        max_bytes=MAX_UPLOAD_BYTES,
-        max_edge=MAX_EDGE,
-    )
+    settings = _settings(chosen, sensitivity, ignore_lighting, allow_unaligned, alignment_mode, noise, edge_tolerance, rectangles)
+    session = _ensure_session(request, response)
+    ip = _client_ip(request)
+    _begin(session, ip, 1, len(original_bytes) + len(comparison_bytes))
     try:
-        job = store.create(original_bytes, comparison_bytes, settings, _ensure_session(request, response))
+        job = store.create(original_bytes, comparison_bytes, settings, session, ip)
     except Busy:
-        raise HTTPException(
-            status_code=429,
-            detail={"code": "busy", "message": "The server is busy. Try again in a moment."},
-        ) from None
+        _refund_ip(ip, 1)
+        raise _busy() from None
     return job
 
 
@@ -172,10 +180,8 @@ async def create_batch(
     exclude: str = Form("[]"),
 ):
     _reject_cross_site(request)
-    _limit_ip(request)
-    _reject_huge_request(request)
-    if not comparison or len(comparison) > 10:
-        raise _rejected("Send between 1 and 10 comparison photos.")
+    if not comparison or len(comparison) > MAX_BATCH:
+        raise _rejected(f"Send between 1 and {MAX_BATCH} comparison photos.")
     chosen = working or DEFAULT_WORKING
     if chosen not in {"fast", "balanced", "full"} or alignment_mode not in {"auto", "homography", "affine", "translation", "in_place"}:
         raise _rejected("The compare settings were not recognized.")
@@ -193,12 +199,14 @@ async def create_batch(
             await item.close()
     settings = _settings(chosen, sensitivity, ignore_lighting, allow_unaligned, alignment_mode, noise, edge_tolerance, rectangles)
     session = _ensure_session(request, response)
-    jobs = []
+    ip = _client_ip(request)
+    count = len(comparison_bytes)
+    _begin(session, ip, count, len(original_bytes) + sum(len(item) for item in comparison_bytes))
     try:
-        for payload in comparison_bytes:
-            jobs.append(store.create(original_bytes, payload, settings, session))
+        jobs = store.create_many(original_bytes, comparison_bytes, settings, session, ip)
     except Busy:
-        raise HTTPException(status_code=429, detail={"code": "busy", "message": "The server is busy. Try again in a moment."}) from None
+        _refund_ip(ip, count)
+        raise _busy() from None
     return {"jobs": jobs}
 
 
@@ -224,8 +232,19 @@ async def rerun_job(
     except ValueError:
         raise _rejected("The exclude rectangles could not be read.") from None
     settings = _settings(chosen, sensitivity, ignore_lighting, allow_unaligned, alignment_mode, noise, edge_tolerance, rectangles)
-    job = store.rerun(job_id, _session(request), settings)
+    session = _session(request)
+    ip = _client_ip(request)
+    current = store.get(job_id, session)
+    if current is None or current["status"] in {"queued", "running"}:
+        raise _missing()
+    _begin(session, ip, 1, 0)
+    try:
+        job = store.rerun(job_id, session, settings, ip)
+    except Busy:
+        _refund_ip(ip, 1)
+        raise _busy() from None
     if job is None:
+        _refund_ip(ip, 1)
         raise _missing()
     return job
 
@@ -388,16 +407,10 @@ def _ensure_session(request: Request, response: Response) -> str:
     return current
 
 
-def _reject_huge_request(request: Request) -> None:
-    length = request.headers.get("content-length")
-    if length and length.isdigit() and int(length) > MAX_UPLOAD_BYTES * 2 + 1_000_000:
-        raise _rejected("One of the files was rejected. Use a JPEG or PNG under the size limit.")
-
-
 async def _read_upload(upload: UploadFile) -> bytes:
     data = await upload.read()
     if not data or len(data) > MAX_UPLOAD_BYTES:
-        raise _rejected("One of the files was rejected. Use a JPEG or PNG under the size limit.")
+        raise _rejected(FILE_REJECTED)
     return data
 
 
@@ -447,29 +460,68 @@ def _csv(result: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-_rate_lock = __import__("threading").Lock()
+_rate_lock = threading.Lock()
 _rate_hits: dict[str, list[float]] = {}
+_upload_lock = threading.Lock()
+_uploads_held = 0
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
     return request.client.host if request.client else "local"
 
 
-def _limit_ip(request: Request) -> None:
-    now = time.time()
-    ip = _client_ip(request)
+def _fresh_hits(ip: str, now: float) -> list[float]:
+    hits = [stamp for stamp in _rate_hits.get(ip, []) if now - stamp < 60]
+    _rate_hits[ip] = hits
+    stale = [key for key, values in _rate_hits.items() if not values or now - values[-1] >= 60]
+    for key in stale:
+        _rate_hits.pop(key, None)
+    return hits
+
+
+def _rate_remaining(ip: str) -> int:
     with _rate_lock:
-        hits = [stamp for stamp in _rate_hits.get(ip, []) if now - stamp < 60]
-        if len(hits) >= 30:
-            raise HTTPException(status_code=429, detail={"code": "busy", "message": "Too many comparisons from this network. Try again in a moment."})
-        hits.append(now)
+        return RATE_LIMIT - len(_fresh_hits(ip, time.time()))
+
+
+def _rate_consume(ip: str, count: int) -> None:
+    now = time.time()
+    with _rate_lock:
+        hits = _fresh_hits(ip, now)
+        hits.extend([now] * count)
         _rate_hits[ip] = hits
-        stale = [key for key, values in _rate_hits.items() if not values or now - values[-1] >= 60]
-        for key in stale:
-            _rate_hits.pop(key, None)
+
+
+def _refund_ip(ip: str, count: int) -> None:
+    with _rate_lock:
+        hits = _rate_hits.get(ip, [])
+        del hits[max(0, len(hits) - count) :]
+        _rate_hits[ip] = hits
+
+
+def _begin(session: str, ip: str, count: int, extra_bytes: int) -> None:
+    if not store.fits(session, ip, count, extra_bytes) or _rate_remaining(ip) < count:
+        raise _busy()
+    _rate_consume(ip, count)
+
+
+def _busy() -> HTTPException:
+    return HTTPException(status_code=429, detail={"code": "busy", "message": "The server is busy. Try again in a moment."})
+
+
+def acquire_upload() -> bool:
+    global _uploads_held
+    with _upload_lock:
+        if _uploads_held >= UPLOAD_SLOTS:
+            return False
+        _uploads_held += 1
+        return True
+
+
+def release_upload() -> None:
+    global _uploads_held
+    with _upload_lock:
+        _uploads_held = max(0, _uploads_held - 1)
 
 
 def _reject_cross_site(request: Request) -> None:
@@ -479,7 +531,7 @@ def _reject_cross_site(request: Request) -> None:
     origin = request.headers.get("origin")
     if not origin:
         return
-    expected = f"{request.url.scheme}://{request.url.netloc}"
+    expected = PUBLIC_ORIGIN or f"{request.url.scheme}://{request.url.netloc}"
     if origin != expected and origin not in origins:
         raise HTTPException(status_code=403, detail={"code": "rejected", "message": "Cross-site comparisons are not accepted."})
 
@@ -497,7 +549,34 @@ if _assets.is_dir():
     app.mount("/assets", StaticFiles(directory=_assets), name="assets")
 
 
-BODY_LIMIT = {"max": MAX_UPLOAD_BYTES * 2 + 1_000_000}
+_body_overrides: dict[str, int] = {}
+
+
+def body_limit(path: str) -> int:
+    if path in _body_overrides:
+        return _body_overrides[path]
+    if path == "/api/jobs":
+        return MAX_UPLOAD_BYTES * 2 + 1_000_000
+    if path == "/api/batches":
+        return MAX_UPLOAD_BYTES * (MAX_BATCH + 1) + 1_000_000
+    return 2_000_000
+
+
+def _raw_headers() -> list[tuple[bytes, bytes]]:
+    return [
+        (b"content-type", b"application/json"),
+        (b"cache-control", b"no-store"),
+        (b"x-content-type-options", b"nosniff"),
+        (b"referrer-policy", b"no-referrer"),
+        (b"x-frame-options", b"DENY"),
+        (b"content-security-policy", _CSP.encode()),
+        (b"permissions-policy", _PERMISSIONS.encode()),
+    ]
+
+
+async def _send_raw(send, status: int, payload: bytes) -> None:
+    await send({"type": "http.response.start", "status": status, "headers": _raw_headers()})
+    await send({"type": "http.response.body", "body": payload})
 
 
 class BodyLimitMiddleware:
@@ -505,41 +584,44 @@ class BodyLimitMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope.get("method") not in {"POST", "PUT", "PATCH"} or not str(scope.get("path", "")).startswith("/api/"):
+        path = str(scope.get("path", ""))
+        limited = scope["type"] == "http" and scope.get("method") in {"POST", "PUT", "PATCH"} and path.startswith("/api/")
+        if not limited:
             await self.app(scope, receive, send)
             return
-        chunks = []
-        total = 0
-        while True:
-            message = await receive()
-            if message["type"] != "http.request":
+        if not acquire_upload():
+            await _send_raw(send, 429, b'{"detail":{"code":"busy","message":"The server is busy. Try again in a moment."}}')
+            return
+        try:
+            chunks = []
+            total = 0
+            limit = body_limit(path)
+            while True:
+                message = await receive()
+                if message["type"] != "http.request":
+                    chunks.append(message)
+                    continue
+                body = message.get("body") or b""
+                total += len(body)
+                if total > limit:
+                    await _send_raw(send, 413, b'{"detail":{"code":"rejected","message":"Upload is too large."}}')
+                    return
                 chunks.append(message)
-                continue
-            body = message.get("body") or b""
-            total += len(body)
-            if total > BODY_LIMIT["max"]:
-                payload = b'{"detail":{"code":"rejected","message":"Upload is too large."}}'
-                await send({
-                    "type": "http.response.start",
-                    "status": 413,
-                    "headers": [(b"content-type", b"application/json"), (b"cache-control", b"no-store")],
-                })
-                await send({"type": "http.response.body", "body": payload})
-                return
-            chunks.append(message)
-            if not message.get("more_body", False):
-                break
-        index = 0
+                if not message.get("more_body", False):
+                    break
+            index = 0
 
-        async def replay():
-            nonlocal index
-            if index < len(chunks):
-                item = chunks[index]
-                index += 1
-                return item
-            return {"type": "http.request", "body": b"", "more_body": False}
+            async def replay():
+                nonlocal index
+                if index < len(chunks):
+                    item = chunks[index]
+                    index += 1
+                    return item
+                return {"type": "http.request", "body": b"", "more_body": False}
 
-        await self.app(scope, replay, send)
+            await self.app(scope, replay, send)
+        finally:
+            release_upload()
 
 
 app.add_middleware(BodyLimitMiddleware)

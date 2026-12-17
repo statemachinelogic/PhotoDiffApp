@@ -1,3 +1,4 @@
+import asyncio
 import io
 import threading
 import time
@@ -8,6 +9,7 @@ from PIL import Image
 
 import photodiff.jobs as jobs
 import photodiff.main as main
+from photodiff.engine import Settings
 from photodiff.engine import compare as real_compare
 from tests.test_engine import texture
 
@@ -20,6 +22,8 @@ def png(array: np.ndarray) -> bytes:
 
 def client() -> TestClient:
     main.store.clear()
+    main._rate_hits.clear()
+    main._uploads_held = 0
     return TestClient(main.app)
 
 
@@ -53,6 +57,8 @@ def test_health_sets_security_headers():
     assert response.headers["x-frame-options"] == "DENY"
     assert "default-src 'self'" in response.headers["content-security-policy"]
     assert response.headers["cache-control"] == "no-store"
+    assert response.headers["permissions-policy"] == "camera=(), microphone=(), geolocation=()"
+    assert response.json()["max_batch"] == 4
 
 
 def test_compare_job_returns_overlay_and_pdf():
@@ -148,8 +154,7 @@ def test_cancel_clears_images(monkeypatch):
 
 
 def test_chunked_body_over_the_cap_is_rejected():
-    previous = main.BODY_LIMIT["max"]
-    main.BODY_LIMIT["max"] = 1000
+    main._body_overrides["/api/jobs"] = 1000
     api = client()
 
     def chunks():
@@ -159,8 +164,9 @@ def test_chunked_body_over_the_cap_is_rejected():
     try:
         response = api.post("/api/jobs", content=chunks(), headers={"content-type": "application/octet-stream"})
     finally:
-        main.BODY_LIMIT["max"] = previous
+        main._body_overrides.pop("/api/jobs", None)
     assert response.status_code == 413
+    assert response.headers["x-content-type-options"] == "nosniff"
 
 
 def test_bad_exclude_is_400():
@@ -224,6 +230,7 @@ def test_cancelled_jobs_are_purged():
         "original_bytes": b"",
         "comparison_bytes": b"",
         "created": 0,
+        "running_since": 0,
         "notify": threading.Event(),
     }
     assert store.get("abc", "session-token-value-123456") is None
@@ -241,7 +248,7 @@ def test_busy_queue_returns_429(monkeypatch):
     def slow(original, comparison, settings, progress=None):
         started.set()
         assert release.wait(5)
-        return compare(original, comparison, settings, progress)
+        return real_compare(original, comparison, settings, progress)
 
     monkeypatch.setattr(jobs, "compare", slow)
     previous = main.store
@@ -253,10 +260,310 @@ def test_busy_queue_returns_429(monkeypatch):
         assert first.status_code == 202
         assert started.wait(2)
         second = post_job(api, image, image)
-        assert second.status_code == 429
-        assert second.json()["detail"]["code"] == "busy"
+        assert second.status_code == 202
+        assert second.json()["status"] == "queued"
         release.set()
-        wait(api, first.json()["id"])
+        assert wait(api, first.json()["id"])["status"] == "done"
+        assert wait(api, second.json()["id"])["status"] == "done"
     finally:
         release.set()
         main.store = previous
+
+
+def _hold(monkeypatch):
+    release = threading.Event()
+
+    def slow(original, comparison, settings, progress=None):
+        release.wait(5)
+        return real_compare(original, comparison, settings, progress)
+
+    monkeypatch.setattr(jobs, "compare", slow)
+    return release
+
+
+def test_batch_runs_one_at_a_time(monkeypatch):
+    release = _hold(monkeypatch)
+    previous = main.store
+    main.store = jobs.JobStore(max_concurrent=1, ttl_seconds=60)
+    api = client()
+    image = png(texture(40, 40, seed=4))
+    try:
+        response = api.post(
+            "/api/batches",
+            files=[
+                ("original", ("original.png", image, "image/png")),
+                ("comparison", ("one.png", image, "image/png")),
+                ("comparison", ("two.png", image, "image/png")),
+                ("comparison", ("three.png", image, "image/png")),
+            ],
+            data={"working": "fast"},
+        )
+        assert response.status_code == 202
+        ids = [item["id"] for item in response.json()["jobs"]]
+        assert len(ids) == 3
+        statuses = [job["status"] for job in main.store._jobs.values()]
+        assert statuses.count("running") + statuses.count("queued") == 3
+        assert sum(1 for job in main.store._jobs.values() if job.get("dispatched")) == 1
+        release.set()
+        assert all(wait(api, job_id)["status"] == "done" for job_id in ids)
+    finally:
+        release.set()
+        main.store = previous
+
+
+def test_address_cap_survives_a_new_session(monkeypatch):
+    release = _hold(monkeypatch)
+    store = jobs.JobStore(max_concurrent=1, ttl_seconds=60)
+    settings = Settings(working="fast")
+    try:
+        for index in range(4):
+            store.create(b"x", b"y", settings, f"session-{index}", "10.0.0.8")
+        try:
+            store.create(b"x", b"y", settings, "session-new", "10.0.0.8")
+            raise AssertionError("the same address should be refused")
+        except jobs.Busy:
+            pass
+        other = store.create(b"x", b"y", settings, "session-other", "10.0.0.9")
+        assert other["status"] == "queued"
+    finally:
+        release.set()
+
+
+def test_oversized_batch_does_not_spend_the_rate_limit():
+    api = client()
+    previous = main.store.max_stored_bytes
+    main.store.max_stored_bytes = 1
+    image = png(texture(16, 16, seed=5))
+    try:
+        response = api.post(
+            "/api/batches",
+            files=[
+                ("original", ("a.png", image, "image/png")),
+                ("comparison", ("b.png", image, "image/png")),
+            ],
+            data={"working": "fast"},
+        )
+        assert response.status_code == 429
+        assert main.store._jobs == {}
+        assert main._rate_hits.get("testclient", []) == []
+    finally:
+        main.store.max_stored_bytes = previous
+
+
+def test_batch_shares_one_original(monkeypatch):
+    release = _hold(monkeypatch)
+    store = jobs.JobStore(max_concurrent=1, ttl_seconds=60)
+    original = b"original-bytes"
+    settings = Settings(working="fast")
+    try:
+        created = store.create_many(original, [b"a", b"b", b"c", b"d"], settings, "session", "10.1.1.1")
+        queued = next(job for job in store._jobs.values() if job["status"] == "queued")
+        assert store.cancel(queued["id"], "session") is True
+        assert store._jobs[queued["id"]]["original_bytes"] is None
+        still = [job for job in store._jobs.values() if job.get("original_bytes") is original]
+        assert len(still) == 3
+        assert store._stored_bytes() == len(original) + sum(len(job["comparison_bytes"]) for job in still)
+        assert len(created) == 4
+    finally:
+        release.set()
+
+
+def test_batch_rate_limit_counts_each_photo():
+    api = client()
+    image = png(texture(16, 16, seed=7))
+    main._rate_consume("testclient", 29)
+    refused = api.post(
+        "/api/batches",
+        files=[
+            ("original", ("a.png", image, "image/png")),
+            ("comparison", ("b.png", image, "image/png")),
+            ("comparison", ("c.png", image, "image/png")),
+        ],
+        data={"working": "fast"},
+    )
+    assert refused.status_code == 429
+    assert len(main._rate_hits["testclient"]) == 29
+    main._rate_hits.clear()
+    main._rate_consume("testclient", 28)
+    accepted = api.post(
+        "/api/batches",
+        files=[
+            ("original", ("a.png", image, "image/png")),
+            ("comparison", ("b.png", image, "image/png")),
+            ("comparison", ("c.png", image, "image/png")),
+        ],
+        data={"working": "fast"},
+    )
+    assert accepted.status_code == 202
+    assert len(main._rate_hits["testclient"]) == 30
+
+
+def test_forwarded_for_does_not_reset_the_rate_limit():
+    api = client()
+    image = png(texture(16, 16, seed=9))
+    main._rate_consume("testclient", 30)
+    response = post_job(api, image, image)
+    assert response.status_code == 429
+    response = api.post(
+        "/api/jobs",
+        files={
+            "original": ("original.png", image, "image/png"),
+            "comparison": ("comparison.png", image, "image/png"),
+        },
+        data={"working": "fast"},
+        headers={"x-forwarded-for": "8.8.8.8"},
+    )
+    assert response.status_code == 429
+
+
+def test_unmatched_paths_keep_the_small_body_cap():
+    assert main.body_limit("/api/jobs/") == 2_000_000
+    assert main.body_limit("/api//batches") == 2_000_000
+
+    async def limited(path: str) -> int:
+        seen = {}
+
+        async def receive():
+            return {"type": "http.request", "body": b"x" * 2_000_001, "more_body": False}
+
+        async def send(message):
+            seen.setdefault("status", message.get("status"))
+
+        await main.BodyLimitMiddleware(main.app)({"type": "http", "method": "POST", "path": path}, receive, send)
+        return seen["status"]
+
+    main._uploads_held = 0
+    assert asyncio.run(limited("/api/jobs/")) == 413
+    assert asyncio.run(limited("/api//batches")) == 413
+
+
+def test_third_upload_is_refused_before_the_body_is_kept():
+    api = client()
+    assert main.acquire_upload()
+    assert main.acquire_upload()
+    try:
+        response = api.post("/api/jobs", content=b"hello", headers={"content-type": "application/octet-stream"})
+        assert response.status_code == 429
+    finally:
+        main.release_upload()
+        main.release_upload()
+
+
+def test_dropped_upload_frees_the_slot():
+    async def receive():
+        raise ConnectionResetError("dropped")
+
+    async def send(message):
+        return None
+
+    async def exercise():
+        middleware = main.BodyLimitMiddleware(main.app)
+        try:
+            await middleware({"type": "http", "method": "POST", "path": "/api/jobs"}, receive, send)
+        except ConnectionResetError:
+            return
+
+    main._uploads_held = 0
+    asyncio.run(exercise())
+    assert main._uploads_held == 0
+    assert main.acquire_upload()
+    main.release_upload()
+
+
+def test_public_origin_is_required_for_the_public_profile():
+    try:
+        main.require_public_origin("public", "")
+        raise AssertionError("the public profile should refuse to start")
+    except RuntimeError:
+        pass
+    main.require_public_origin("public", "https://diff.example")
+    main.require_public_origin("local", "")
+
+
+def test_configured_origin_rejects_a_different_site(monkeypatch):
+    monkeypatch.setattr(main, "PUBLIC_ORIGIN", "https://diff.example")
+    api = client()
+    image = png(texture(16, 16, seed=11))
+    accepted = api.post(
+        "/api/jobs",
+        files={
+            "original": ("original.png", image, "image/png"),
+            "comparison": ("comparison.png", image, "image/png"),
+        },
+        data={"working": "fast"},
+        headers={"origin": "https://diff.example"},
+    )
+    assert accepted.status_code == 202
+    refused = api.post(
+        "/api/jobs",
+        files={
+            "original": ("original.png", image, "image/png"),
+            "comparison": ("comparison.png", image, "image/png"),
+        },
+        data={"working": "fast"},
+        headers={"origin": "https://evil.example"},
+    )
+    assert refused.status_code == 403
+
+
+def test_cancel_removes_a_queued_job_before_it_starts(monkeypatch):
+    calls = []
+    release = threading.Event()
+
+    def slow(original, comparison, settings, progress=None):
+        calls.append(original)
+        release.wait(5)
+        return real_compare(original, comparison, settings, progress)
+
+    monkeypatch.setattr(jobs, "compare", slow)
+    store = jobs.JobStore(max_concurrent=1, ttl_seconds=60)
+    settings = Settings(working="fast")
+    try:
+        created = [store.create(f"body-{index}".encode(), b"y", settings, "session", "10.2.2.2") for index in range(3)]
+        queued = next(job for job in store._jobs.values() if job["status"] == "queued")
+        assert store.cancel(queued["id"], "session") is True
+        release.set()
+        for _ in range(40):
+            if len(calls) >= 2 and all(store._jobs[item["id"]]["status"] in {"done", "error", "cancelled"} for item in created):
+                break
+            time.sleep(0.05)
+        assert store._jobs[queued["id"]]["status"] == "cancelled"
+        assert len(calls) == 2
+    finally:
+        release.set()
+
+
+def test_queued_job_waits_past_the_ttl(monkeypatch):
+    release = _hold(monkeypatch)
+    store = jobs.JobStore(max_concurrent=1, ttl_seconds=0)
+    settings = Settings(working="fast")
+    try:
+        store.create(b"x", b"y", settings, "session", "10.3.3.3")
+        second = store.create(b"x", b"z", settings, "session", "10.3.3.3")
+        queued = store._jobs[second["id"]]
+        queued["created"] = 0
+        store._purge()
+        assert second["id"] in store._jobs
+        assert store._jobs[second["id"]]["status"] == "queued"
+    finally:
+        release.set()
+
+
+def test_cancel_drops_the_stored_photos():
+    api = client()
+    image = png(texture(24, 24, seed=13))
+    job_id = post_job(api, image, image).json()["id"]
+    assert wait(api, job_id)["status"] == "done"
+    assert api.post(f"/api/jobs/{job_id}/cancel").status_code == 200
+    stored = main.store._jobs[job_id]
+    assert stored["original_bytes"] is None
+    assert stored["comparison_bytes"] is None
+
+
+def test_report_status_must_be_known():
+    api = client()
+    image = png(texture(24, 24, seed=14))
+    job_id = post_job(api, image, image).json()["id"]
+    assert wait(api, job_id)["status"] == "done"
+    report = api.post(f"/api/jobs/{job_id}/report.pdf", json={"notes": [{"id": 0, "status": "bold"}]})
+    assert report.status_code == 422

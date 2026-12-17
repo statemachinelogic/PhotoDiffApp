@@ -56,6 +56,13 @@ class Busy(Exception):
     """Too many compares are already running."""
 
 
+SESSION_CAP = 4
+ADDRESS_CAP = 4
+GLOBAL_CAP = 12
+_ACTIVE = {"queued", "running"}
+FILE_REJECTED = "One of the files was rejected. Use a JPEG, PNG, WEBP, BMP, or HEIC under the size limit."
+
+
 class JobStore:
     def __init__(self, max_concurrent: int = 2, ttl_seconds: int = 900, max_stored_bytes: int = 256 * 1024 * 1024):
         self.max_concurrent = max_concurrent
@@ -68,39 +75,46 @@ class JobStore:
         with self._lock:
             self._jobs.clear()
 
-    def create(self, original: bytes, comparison: bytes, settings: Settings, session: str) -> dict:
+    def fits(self, session: str, client_ip: str, count: int, extra_bytes: int) -> bool:
         with self._lock:
             self._purge()
-            active = sum(1 for job in self._jobs.values() if job["status"] in {"queued", "running"})
-            if active >= self.max_concurrent:
-                _count("busy")
-                raise Busy()
-            _count("started")
-            job_id = uuid.uuid4().hex
-            job = {
-                "id": job_id,
-                "session": session,
-                "status": "queued",
-                "stage": "queued",
-                "percent": 0,
-                "error": None,
-                "result": None,
-                "images": {},
-                "original_bytes": original,
-                "comparison_bytes": comparison,
-                "cancel": False,
-                "notify": threading.Event(),
-                "created": time.time(),
-            }
-            self._evict(keep=job_id)
-            self._jobs[job_id] = job
-        threading.Thread(
-            target=self._run,
-            args=(job_id, original, comparison, settings),
-            daemon=True,
-            name=f"photodiff-{job_id[:8]}",
-        ).start()
-        return self._public(job)
+            try:
+                self._require(session, client_ip, count, extra_bytes, record=False)
+            except Busy:
+                return False
+            return True
+
+    def create(self, original: bytes, comparison: bytes, settings: Settings, session: str, client_ip: str) -> dict:
+        with self._lock:
+            self._purge()
+            self._require(session, client_ip, 1, len(original) + len(comparison))
+            job = self._make(original, comparison, settings, session, client_ip, id(original))
+            self._jobs[job["id"]] = job
+            job_id = job["id"]
+        self._pump()
+        return self.get(job_id, session) or {}
+
+    def create_many(
+        self,
+        original: bytes,
+        comparisons: list[bytes],
+        settings: Settings,
+        session: str,
+        client_ip: str,
+    ) -> list[dict]:
+        extra = len(original) + sum(len(item) for item in comparisons)
+        with self._lock:
+            self._purge()
+            self._require(session, client_ip, len(comparisons), extra)
+            shared = id(original)
+            job_ids = []
+            for comparison in comparisons:
+                job = self._make(original, comparison, settings, session, client_ip, shared)
+                self._jobs[job["id"]] = job
+                job_ids.append(job["id"])
+        self._pump()
+        with self._lock:
+            return [self._public(self._jobs[job_id]) for job_id in job_ids if job_id in self._jobs]
 
     def get(self, job_id: str, session: str) -> dict | None:
         with self._lock:
@@ -122,8 +136,7 @@ class JobStore:
             if job is None:
                 return False
             job["cancel"] = True
-            job["images"] = {}
-            job["result"] = None
+            self._release_held(job)
             del self._jobs[job_id]
             logger.info("job %s deleted", job_id[:8])
             return True
@@ -134,15 +147,44 @@ class JobStore:
             if job is None:
                 return False
             job["cancel"] = True
-            if job["status"] != "running" and job["status"] != "queued":
-                job["images"] = {}
+            if job["status"] == "queued" and not job.get("dispatched"):
+                self._release_held(job)
+                job["status"] = "cancelled"
+                job["stage"] = "cancelled"
+                job["running_since"] = time.time()
+                job["notify"].set()
+            elif job["status"] not in _ACTIVE:
+                self._release_held(job)
                 job["result"] = None
                 job["status"] = "cancelled"
                 job["stage"] = "cancelled"
+                if not job.get("running_since"):
+                    job["running_since"] = time.time()
+                job["notify"].set()
             logger.info("job %s cancel requested", job_id[:8])
             return True
 
     def _run(self, job_id: str, original: bytes, comparison: bytes, settings: Settings) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.get("cancel"):
+                if job is not None:
+                    self._release_held(job)
+                    job["status"] = "cancelled"
+                    job["stage"] = "cancelled"
+                    job["images"] = {}
+                    job["result"] = None
+                    if not job.get("running_since"):
+                        job["running_since"] = time.time()
+                    job["notify"].set()
+                aborted = True
+            else:
+                job["status"] = "running"
+                aborted = False
+        if aborted:
+            self._pump()
+            return
+
         def progress(stage: str, percent: int) -> None:
             with self._lock:
                 job = self._jobs.get(job_id)
@@ -196,37 +238,36 @@ class JobStore:
             self._fail(
                 job_id,
                 "rejected",
-                "One of the files was rejected. Use a JPEG or PNG under the size limit.",
+                FILE_REJECTED,
             )
         except Exception as exc:
             logger.error("job %s failed (%s)", job_id[:8], type(exc).__name__)
             self._fail(job_id, "failed", "Comparison failed. Try again with different photos.")
         finally:
             _record_duration(started_at)
+            self._pump()
 
-    def rerun(self, job_id: str, session: str, settings: Settings) -> dict | None:
+    def rerun(self, job_id: str, session: str, settings: Settings, client_ip: str) -> dict | None:
         with self._lock:
             job = self._owned(job_id, session)
-            if job is None or job["status"] in {"queued", "running"}:
+            if job is None or job["status"] in _ACTIVE:
                 return None
             if not job.get("original_bytes") or not job.get("comparison_bytes"):
                 return None
-            original = job["original_bytes"]
-            comparison = job["comparison_bytes"]
+            self._require(session, client_ip, 1, 0)
             job["cancel"] = False
+            job["dispatched"] = False
             job["status"] = "queued"
             job["stage"] = "queued"
             job["percent"] = 0
             job["error"] = None
             job["result"] = None
             job["images"] = {}
+            job["settings"] = settings
+            job["client_ip"] = client_ip
+            job["running_since"] = None
             job["notify"].set()
-        threading.Thread(
-            target=self._run,
-            args=(job_id, original, comparison, settings),
-            daemon=True,
-            name=f"photodiff-{job_id[:8]}",
-        ).start()
+        self._pump()
         return self.get(job_id, session)
 
     def wait_update(self, job_id: str, session: str, timeout: float) -> None:
@@ -238,12 +279,95 @@ class JobStore:
             event.clear()
         event.wait(timeout)
 
+    def _make(self, original: bytes, comparison: bytes, settings: Settings, session: str, client_ip: str, original_key: int) -> dict:
+        _count("started")
+        return {
+            "id": uuid.uuid4().hex,
+            "session": session,
+            "client_ip": client_ip,
+            "status": "queued",
+            "stage": "queued",
+            "percent": 0,
+            "error": None,
+            "result": None,
+            "images": {},
+            "original_bytes": original,
+            "original_key": original_key,
+            "comparison_bytes": comparison,
+            "settings": settings,
+            "cancel": False,
+            "dispatched": False,
+            "notify": threading.Event(),
+            "created": time.time(),
+            "running_since": None,
+        }
+
+    def _require(self, session: str, client_ip: str, count: int, extra_bytes: int, record: bool = True) -> None:
+        self._make_room(extra_bytes)
+        active = [job for job in self._jobs.values() if job["status"] in _ACTIVE]
+        session_count = sum(1 for job in active if job["session"] == session)
+        address_count = sum(1 for job in active if job.get("client_ip") == client_ip)
+        if (
+            len(active) + count > GLOBAL_CAP
+            or session_count + count > SESSION_CAP
+            or address_count + count > ADDRESS_CAP
+            or self._stored_bytes() + extra_bytes > self.max_stored_bytes
+        ):
+            if record:
+                _count("busy")
+            raise Busy()
+
+    def _make_room(self, extra: int) -> None:
+        while self._stored_bytes() + extra > self.max_stored_bytes:
+            candidates = [job for job in self._jobs.values() if job["status"] not in _ACTIVE]
+            if not candidates:
+                return
+            oldest = min(candidates, key=lambda job: job.get("running_since") or job["created"])
+            del self._jobs[oldest["id"]]
+
+    def _release_held(self, job: dict) -> None:
+        job["comparison_bytes"] = None
+        job["original_bytes"] = None
+        job["images"] = {}
+
+    def _pump(self) -> None:
+        launch: list[tuple[str, bytes, bytes, Settings]] = []
+        with self._lock:
+            inflight = sum(1 for job in self._jobs.values() if job.get("dispatched") and job["status"] in _ACTIVE)
+            for job in self._jobs.values():
+                if inflight >= self.max_concurrent:
+                    break
+                if job["status"] != "queued" or job.get("cancel") or job.get("dispatched"):
+                    continue
+                original = job.get("original_bytes")
+                comparison = job.get("comparison_bytes")
+                if not original or not comparison:
+                    continue
+                job["dispatched"] = True
+                job["running_since"] = time.time()
+                inflight += 1
+                launch.append((job["id"], original, comparison, job["settings"]))
+        for job_id, original, comparison, settings in launch:
+            threading.Thread(
+                target=self._run,
+                args=(job_id, original, comparison, settings),
+                daemon=True,
+                name=f"photodiff-{job_id[:8]}",
+            ).start()
+
     def _stored_bytes(self) -> int:
         total = 0
+        seen: set[int] = set()
         for job in self._jobs.values():
             total += sum(len(value) for value in job["images"].values())
-            total += len(job.get("original_bytes") or b"")
-            total += len(job.get("comparison_bytes") or b"")
+            original = job.get("original_bytes")
+            key = job.get("original_key")
+            if original and key not in seen:
+                seen.add(key)
+                total += len(original)
+            comparison = job.get("comparison_bytes")
+            if comparison:
+                total += len(comparison)
         return total
 
     def _evict(self, keep: str | None = None) -> None:
@@ -270,7 +394,7 @@ class JobStore:
             job = self._jobs.get(job_id)
             if job is None:
                 return
-            job["images"] = {}
+            self._release_held(job)
             job["result"] = None
             job["status"] = status
             job["stage"] = status
@@ -293,7 +417,7 @@ class JobStore:
         stale = [
             job_id
             for job_id, job in self._jobs.items()
-            if job["status"] in {"done", "error", "cancelled"} and job["created"] < cutoff
+            if job["status"] in {"done", "error", "cancelled"} and job.get("running_since") is not None and job["running_since"] < cutoff
         ]
         for job_id in stale:
             del self._jobs[job_id]
