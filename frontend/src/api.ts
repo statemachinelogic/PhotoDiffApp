@@ -7,7 +7,9 @@ export const STAGE_LABELS: Record<string, string> = {
   normalize: "Matching exposure",
   diff: "Finding changes",
   encode: "Preparing images",
+  preview: "Showing a fast preview",
   done: "Done",
+  cancelled: "Cleared",
   error: "Stopped",
 }
 
@@ -15,8 +17,9 @@ export function stageLabel(stage: string): string {
   return STAGE_LABELS[stage] ?? "Working"
 }
 
-export function imageUrl(jobId: string, kind: "original" | "comparison" | "overlay" | "heatmap"): string {
-  return `/api/jobs/${jobId}/${kind}.webp`
+export function imageUrl(jobId: string, kind: "original" | "comparison" | "overlay" | "heatmap", version = ""): string {
+  const base = `/api/jobs/${jobId}/${kind}.webp`
+  return version ? `${base}?v=${encodeURIComponent(version)}` : base
 }
 
 export function cropUrl(jobId: string, regionId: number): string {
@@ -30,6 +33,8 @@ type CompareInput = {
   ignoreLighting: boolean
   working: string
   allowUnaligned: boolean
+  alignmentMode: "auto" | "in_place"
+  noise: number
   exclude: ExcludeRect[]
 }
 
@@ -41,6 +46,8 @@ export async function createJob(input: CompareInput): Promise<Job> {
   body.append("ignore_lighting", String(input.ignoreLighting))
   body.append("working", input.working)
   body.append("allow_unaligned", String(input.allowUnaligned))
+  body.append("alignment_mode", input.alignmentMode)
+  body.append("noise", String(input.noise))
   body.append(
     "exclude",
     JSON.stringify(input.exclude.map(({ x, y, width, height }) => ({ x, y, width, height }))),
@@ -50,6 +57,14 @@ export async function createJob(input: CompareInput): Promise<Job> {
 
 export async function fetchJob(id: string): Promise<Job> {
   return parse<Job>(await fetch(`/api/jobs/${id}`))
+}
+
+export async function deleteJob(id: string): Promise<void> {
+  await fetch(`/api/jobs/${id}`, { method: "DELETE" })
+}
+
+export async function cancelJob(id: string): Promise<void> {
+  await fetch(`/api/jobs/${id}/cancel`, { method: "POST" })
 }
 
 export async function downloadReport(id: string, fields: { name: string; imageName: string; summary: string; location: string }): Promise<void> {

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
-import { createJob, cropUrl, downloadReport, fetchJob, imageUrl, stageLabel } from "./api"
+import { cancelJob, createJob, cropUrl, deleteJob, downloadReport, fetchJob, imageUrl, stageLabel } from "./api"
 import type { ExcludeRect, Job, Mode } from "./types"
 import { Viewer } from "./Viewer"
 
@@ -12,6 +12,8 @@ export function App() {
   const [ignoreLighting, setIgnoreLighting] = useState(true)
   const [working, setWorking] = useState("balanced")
   const [allowUnaligned, setAllowUnaligned] = useState(false)
+  const [noise, setNoise] = useState(50)
+  const [strength, setStrength] = useState(70)
   const [excludeMode, setExcludeMode] = useState(false)
   const [excludeRects, setExcludeRects] = useState<ExcludeRect[]>([])
   const [mode, setMode] = useState<Mode>("side")
@@ -23,15 +25,50 @@ export function App() {
   const originalInput = useRef<HTMLInputElement>(null)
   const comparisonInput = useRef<HTMLInputElement>(null)
   const abortRef = useRef<AbortController | null>(null)
+  const jobIdRef = useRef<string | null>(null)
 
   const running = job?.status === "queued" || job?.status === "running"
-  const result = job?.status === "done" ? job.result : null
-  const aligned = Boolean(result?.alignment.applied && result.alignment.method !== "none")
+  const result = job && job.status !== "cancelled" ? job.result : null
+  const version = job && result ? `${job.stage}-${result.working_size.width}` : ""
+  const aligned = Boolean(result)
+
+  useEffect(() => {
+    jobIdRef.current = job?.id ?? null
+  }, [job])
+
+  useEffect(() => {
+    const onHide = () => {
+      const id = jobIdRef.current
+      if (id) navigator.sendBeacon(`/api/jobs/${id}/forget`)
+    }
+    window.addEventListener("pagehide", onHide)
+    return () => window.removeEventListener("pagehide", onHide)
+  }, [])
+
+  useEffect(() => {
+    fetch("/api/health")
+      .then((response) => response.json())
+      .then((body: { default_working?: string }) => {
+        if (body.default_working) setWorking(body.default_working)
+      })
+      .catch(() => undefined)
+  }, [])
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       const target = event.target as HTMLElement | null
-      if (target?.closest("input, textarea")) return
+      if (target?.closest("input, textarea, select")) return
+      if (event.key === "ArrowDown" || event.key === "ArrowRight" || event.key === "ArrowUp" || event.key === "ArrowLeft") {
+        if (!regions.length) return
+        event.preventDefault()
+        const direction = event.key === "ArrowDown" || event.key === "ArrowRight" ? 1 : -1
+        const index = regions.findIndex((region) => region.id === selectedId)
+        const next = regions[(index + direction + regions.length) % regions.length]
+        setSelectedId(next.id)
+        setMode("side")
+        setExcludeMode(false)
+        return
+      }
       if (!(event.ctrlKey || event.metaKey)) return
       const key = event.key.toLowerCase()
       if (key === "enter") {
@@ -68,8 +105,10 @@ export function App() {
     setSelectedId(null)
   }
 
-  async function runCompare() {
+  async function runCompare(alignmentMode: "auto" | "in_place" = "auto") {
     if (!original || !comparison || running) return
+    const previous = jobIdRef.current
+    if (previous) void deleteJob(previous)
     setNotice(null)
     setSelectedId(null)
     abortRef.current?.abort()
@@ -83,20 +122,45 @@ export function App() {
         ignoreLighting,
         working,
         allowUnaligned,
+        alignmentMode,
+        noise,
         exclude: excludeRects,
       })
+      if (abort.signal.aborted) {
+        void deleteJob(created.id)
+        return
+      }
       setJob(created)
       let current = created
-      while (!abort.signal.aborted && current.status !== "done" && current.status !== "error") {
+      while (!abort.signal.aborted && current.status !== "done" && current.status !== "error" && current.status !== "cancelled") {
         await delay(300)
         current = await fetchJob(created.id)
         if (!abort.signal.aborted) setJob(current)
       }
       if (current.status === "error") setNotice(current.error?.message ?? "Comparison failed.")
-      if (current.status === "done") setMode("side")
+      if (current.status === "done" || current.result) setMode("side")
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Comparison failed.")
     }
+  }
+
+  async function stopCompare() {
+    const id = job?.id
+    abortRef.current?.abort()
+    if (id) await cancelJob(id)
+  }
+
+  async function clearPhotos() {
+    const id = jobIdRef.current
+    abortRef.current?.abort()
+    if (id) await deleteJob(id)
+    jobIdRef.current = null
+    setOriginal(null)
+    setComparison(null)
+    setJob(null)
+    setExcludeRects([])
+    setNotice(null)
+    setSelectedId(null)
   }
 
   async function saveReport() {
@@ -111,10 +175,10 @@ export function App() {
     }
   }
 
-  const serverOriginal = job?.status === "done" && aligned ? imageUrl(job.id, "original") : originalUrl
-  const serverComparison = job?.status === "done" && aligned ? imageUrl(job.id, "comparison") : comparisonUrl
-  const overlay = job?.status === "done" ? imageUrl(job.id, "overlay") : null
-  const heatmap = job?.status === "done" ? imageUrl(job.id, "heatmap") : null
+  const serverOriginal = job && aligned ? imageUrl(job.id, "original", version) : originalUrl
+  const serverComparison = job && aligned ? imageUrl(job.id, "comparison", version) : comparisonUrl
+  const overlay = job && result ? imageUrl(job.id, "overlay", version) : null
+  const heatmap = job && result ? imageUrl(job.id, "heatmap", version) : null
   const regions = result?.differences ?? []
 
   return (
@@ -124,9 +188,16 @@ export function App() {
           <p className="brand">PhotoDiff</p>
           <p className="tag">Compare two photos and mark what changed.</p>
         </div>
-        <button className="primary" disabled={!original || !comparison || running} onClick={() => void runCompare()}>
-          {running ? "Comparing" : "Compare"}
-        </button>
+        <div className="header-actions">
+          {running && (
+            <button type="button" onClick={() => void stopCompare()}>
+              Cancel
+            </button>
+          )}
+          <button className="primary" disabled={!original || !comparison || running} onClick={() => void runCompare()}>
+            {running ? "Comparing" : "Compare"}
+          </button>
+        </div>
       </header>
       <aside className="side">
         <DropZone
@@ -164,10 +235,18 @@ export function App() {
             <option value="full">Full, up to 4096 px</option>
           </select>
         </label>
+        <label className="field">
+          Noise suppression {noise}
+          <input type="range" min={0} max={100} value={noise} onChange={(event) => setNoise(Number(event.target.value))} />
+          <span className="hint">Higher hides JPEG grit and tiny specks. Lower keeps faint detail.</span>
+        </label>
         <label className="check">
           <input type="checkbox" checked={allowUnaligned} onChange={(event) => setAllowUnaligned(event.target.checked)} />
           Compare even if alignment fails
         </label>
+        <button type="button" className="quiet-button" onClick={() => void clearPhotos()}>
+          Clear photos
+        </button>
         <label className="check">
           <input type="checkbox" checked={excludeMode} onChange={(event) => setExcludeMode(event.target.checked)} />
           Draw areas to ignore
@@ -208,10 +287,18 @@ export function App() {
         {result?.resized && <p className="banner quiet">Shown at the working size, which is smaller than the file.</p>}
         {result?.truncated && <p className="banner quiet">Showing the 300 largest changes.</p>}
         {result && (
-          <p className="alignment">
-            {result.alignment.applied ? "Aligned" : "Not aligned"} · {result.alignment.method}
-            {result.alignment.applied ? ` · ${Math.round(result.alignment.confidence * 100)}%` : ""}
-          </p>
+          <div className="alignment-row">
+            <p className="alignment">{result.alignment.message}{result.preview ? " Preview is showing while the full size finishes." : ""}</p>
+            <button type="button" disabled={running || !original || !comparison} onClick={() => void runCompare("in_place")}>
+              Compare in place
+            </button>
+          </div>
+        )}
+        {result && (
+          <label className="strength">
+            Highlight {strength}
+            <input type="range" min={0} max={100} value={strength} onChange={(event) => setStrength(Number(event.target.value))} />
+          </label>
         )}
         <Viewer
           mode={mode}
@@ -232,6 +319,7 @@ export function App() {
           onExcludeRects={(rects) =>
             setExcludeRects(rects.map((rect) => ({ ...rect, id: rect.id === "draft" ? crypto.randomUUID() : rect.id })))
           }
+          strength={strength}
         />
       </main>
       <aside className="diffs">
@@ -241,7 +329,7 @@ export function App() {
           {regions.map((region) => (
             <li key={region.id}>
               <button className={selectedId === region.id ? "selected" : ""} onClick={() => { setSelectedId(region.id); setMode("side"); setExcludeMode(false) }}>
-                {job && <img src={cropUrl(job.id, region.id)} alt="" />}
+                {job && <img src={`${cropUrl(job.id, region.id)}?v=${version}`} alt="" />}
                 <span>
                   <strong>#{region.id + 1}</strong>
                   <span>{region.width}×{region.height} · {region.score.toFixed(2)}</span>

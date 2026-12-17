@@ -101,7 +101,18 @@ main {
 .progress { display: grid; grid-template-columns: 160px 1fr; gap: 10px; align-items: center; padding: 0 12px 8px; font-size: 13px; }
 .progress div { height: 8px; background: #2a2c32; border-radius: 99px; overflow: hidden; }
 .progress div span { display: block; height: 100%; background: var(--accent); }
-.banner, .alignment { margin: 0 12px 8px; font-size: 13px; }
+.header-actions, .alignment-row, .strength { display: flex; align-items: center; gap: 8px; }
+.header-actions button, .alignment-row button, .quiet-button {
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 12px;
+  color: var(--muted);
+}
+.alignment-row, .strength { margin: 0 12px 8px; }
+.strength { font-size: 13px; color: var(--muted); }
+.strength input { flex: 1; }
+.banner, .alignment { margin: 0; font-size: 13px; }
 .banner { color: #e3b2a8; }
 .banner.quiet, .alignment { color: var(--muted); }
 .view { flex: 1 1 auto; min-height: 0; min-width: 0; }
@@ -128,6 +139,7 @@ main {
 .stage.empty { display: grid; place-items: center; color: var(--muted); padding: 24px; text-align: center; }
 .world { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
 .world img, .exclude-wrap img { width: 100%; height: 100%; display: block; user-select: none; }
+.world img.cover { position: absolute; inset: 0; }
 .world svg, .exclude-wrap svg { position: absolute; inset: 0; width: 100%; height: 100%; }
 .region { fill: transparent; stroke: var(--accent); stroke-width: 2; vector-effect: non-scaling-stroke; cursor: pointer; }
 .region.selected { stroke: #f4f4f5; }

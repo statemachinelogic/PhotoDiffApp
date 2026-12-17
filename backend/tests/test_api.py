@@ -8,7 +8,7 @@ from PIL import Image
 
 import photodiff.jobs as jobs
 import photodiff.main as main
-from photodiff.engine import compare
+from photodiff.engine import compare as real_compare
 from tests.test_engine import texture
 
 
@@ -39,7 +39,7 @@ def post_job(api: TestClient, original: bytes, comparison: bytes, **fields):
 def wait(api: TestClient, job_id: str) -> dict:
     for _ in range(80):
         body = api.get(f"/api/jobs/{job_id}").json()
-        if body["status"] in {"done", "error"}:
+        if body["status"] in {"done", "error", "cancelled"}:
             return body
         time.sleep(0.05)
     raise AssertionError("job did not finish")
@@ -51,6 +51,8 @@ def test_health_sets_security_headers():
     assert response.json()["status"] == "ok"
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["x-frame-options"] == "DENY"
+    assert "default-src 'self'" in response.headers["content-security-policy"]
+    assert response.headers["cache-control"] == "no-store"
 
 
 def test_compare_job_returns_overlay_and_pdf():
@@ -68,6 +70,7 @@ def test_compare_job_returns_overlay_and_pdf():
     overlay = api.get(f"/api/jobs/{job_id}/overlay.webp")
     assert overlay.status_code == 200
     assert overlay.headers["content-type"] == "image/webp"
+    assert overlay.headers["cache-control"] == "no-store"
     region_id = finished["result"]["differences"][0]["id"]
     crop = api.get(f"/api/jobs/{job_id}/crops/{region_id}.webp")
     assert crop.status_code == 200
@@ -86,6 +89,62 @@ def test_text_upload_finishes_as_rejected():
     finished = wait(api, created.json()["id"])
     assert finished["status"] == "error"
     assert finished["error"]["code"] == "rejected"
+
+
+def test_session_cookie_gates_the_job_and_delete_clears_it():
+    api = client()
+    image = png(texture(64, 64, seed=3))
+    created = post_job(api, image, image)
+    job_id = created.json()["id"]
+    assert wait(api, job_id)["status"] == "done"
+    outsider = TestClient(main.app)
+    assert outsider.get(f"/api/jobs/{job_id}").status_code == 404
+    assert outsider.get(f"/api/jobs/{job_id}/original.webp").status_code == 404
+    assert api.delete(f"/api/jobs/{job_id}").status_code == 204
+    assert api.get(f"/api/jobs/{job_id}").status_code == 404
+    assert api.get(f"/api/jobs/{job_id}/original.webp").status_code == 404
+
+
+def test_balanced_runs_a_fast_preview_first(monkeypatch):
+    calls = []
+    real = jobs.compare
+
+    def wrapped(original, comparison, settings, progress=None):
+        calls.append(settings.working)
+        return real(original, comparison, settings, progress)
+
+    monkeypatch.setattr(jobs, "compare", wrapped)
+    api = client()
+    image = png(texture(48, 48, seed=4))
+    created = post_job(api, image, image, working="balanced")
+    finished = wait(api, created.json()["id"])
+    assert calls[0] == "fast"
+    assert calls[-1] == "balanced"
+    assert finished["status"] == "done"
+    assert finished["result"]["preview"] is False
+
+
+def test_cancel_clears_images(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow(original, comparison, settings, progress=None):
+        started.set()
+        assert release.wait(5)
+        return real_compare(original, comparison, settings, progress)
+
+    monkeypatch.setattr(jobs, "compare", slow)
+    api = client()
+    image = png(texture(40, 40, seed=5))
+    created = post_job(api, image, image)
+    job_id = created.json()["id"]
+    assert started.wait(2)
+    cancelled = api.post(f"/api/jobs/{job_id}/cancel")
+    assert cancelled.status_code == 200
+    release.set()
+    finished = wait(api, job_id)
+    assert finished["status"] == "cancelled"
+    assert api.get(f"/api/jobs/{job_id}/overlay.webp").status_code == 404
 
 
 def test_unknown_job_is_404():

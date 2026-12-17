@@ -18,7 +18,7 @@ export type ExcludeRect = {
 
 export type Job = {
   id: string
-  status: "queued" | "running" | "done" | "error"
+  status: "queued" | "running" | "done" | "error" | "cancelled"
   stage: string
   percent: number
   error: { code: string; message: string } | null
@@ -38,12 +38,15 @@ export type Job = {
     }
     resized: boolean
     truncated: boolean
+    preview?: boolean
     differences: Region[]
     settings: {
       sensitivity: number
       ignore_lighting: boolean
       working: string
       allow_unaligned: boolean
+      alignment_mode?: string
+      noise?: number
     }
   } | null
 }

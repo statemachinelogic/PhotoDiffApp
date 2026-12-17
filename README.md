@@ -1,6 +1,6 @@
 # PhotoDiff
 
-PhotoDiff compares two photos in the browser. A Python service aligns the comparison photo onto the original, marks what changed, and builds a PDF report. Photos stay in memory and are discarded when the job expires.
+PhotoDiff compares two photos in the browser. A Python service aligns the comparison photo onto the original, marks what changed, and builds a PDF report. Photos stay in memory for the comparison and are not written into the app's files or logs. Clear photos, or close the tab, to drop them immediately. Otherwise they expire after 15 minutes. A PDF exists only when you download it.
 
 ## Run it locally
 
@@ -36,10 +36,10 @@ Python 3.10 or newer. On Debian, OpenCV's wheel needs `libglib2.0-0`. The browse
 ## How a comparison works
 
 1. Drop an original photo and a comparison photo.
-2. Choose sensitivity (0 finds only strong changes, 100 finds faint ones), whether to ignore lighting, and a working size.
+2. Choose sensitivity (0 finds only strong changes, 100 finds faint ones), noise suppression, whether to ignore lighting, and a working size.
 3. Optionally draw rectangles on the comparison photo for timestamps, borders, or watermarks to ignore.
 4. Compare. The bar follows reading, aligning, exposure matching, finding changes, and preparing images.
-5. Inspect the result side by side, with a wipe, as a heatmap, or as boxes. Click a change to zoom to it.
+5. Inspect the original, the comparison, and the red highlight together. The highlight strength slider fades the red. Arrow keys step through the change list. Zoom and pan stay linked across the three photos. Compare in place skips the warp.
 6. Download the overlay, the heatmap, or a five-page PDF.
 
 Alignment tries AKAZE features and a homography first, then an affine fit, then a translation. If none of those beats comparing the photos in place, same-size photos are compared on their shared pixel grid. Different frames that cannot be aligned stop with a message, unless you turn on "Compare even if alignment fails."
@@ -64,15 +64,9 @@ docker run --rm -p 8000:8000 photodiff
 
 This repo does not deploy anything. The same container can sit behind the proxy that already serves statemachinelogicllc.com, on a name such as `diff.statemachinelogicllc.com`.
 
-For that host, set tighter limits than the local defaults:
+For that host, set `PHOTODIFF_PROFILE=public`. That profile uses an 8 MB upload cap, a 4096 px edge, one comparison at a time, a 2 minute expiry, and Fast as the working size. Any of `MAX_UPLOAD_MB`, `MAX_EDGE`, `MAX_CONCURRENT`, `JOB_TTL_SECONDS`, and `CORS_ORIGINS` still override a single value.
 
-- `MAX_UPLOAD_MB` (default 25)
-- `MAX_EDGE` (default 12000)
-- `MAX_CONCURRENT` (default 2)
-- `JOB_TTL_SECONDS` (default 900)
-- `CORS_ORIGINS` for any extra browser origin
-
-Run a single Uvicorn worker. Jobs live in that process. Terminate TLS at the proxy. There are no accounts and no saved comparisons.
+Run one Uvicorn worker. The server keeps the pictures only in that process, and only until the tab closes, Clear photos is used, or the timer expires. Image responses are `Cache-Control: no-store`. A job URL without the browser's session cookie does not return the photos. Terminate TLS at the proxy. There are no accounts and no saved comparisons.
 
 ## Desktop script
 

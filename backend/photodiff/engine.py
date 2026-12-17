@@ -24,12 +24,18 @@ class ImageRejected(Exception):
     """The upload is not a usable image."""
 
 
+class CompareCancelled(Exception):
+    """The caller asked the compare to stop between stages."""
+
+
 @dataclass
 class Settings:
     sensitivity: int = 50
     ignore_lighting: bool = True
     working: str = "balanced"
     allow_unaligned: bool = False
+    alignment_mode: str = "auto"
+    noise: int = 50
     exclude: list[tuple[float, float, float, float]] = field(default_factory=list)
     max_bytes: int = 25 * 1024 * 1024
     max_edge: int = 12000
@@ -128,7 +134,10 @@ def compare(
     resized = original_work.shape != original.shape or comparison_work.shape != comparison.shape
 
     report("align", 32)
-    aligned, valid, alignment = _align(original_work, comparison_work)
+    if settings.alignment_mode == "in_place":
+        aligned, valid, alignment = _in_place(original_work, comparison_work)
+    else:
+        aligned, valid, alignment = _align(original_work, comparison_work)
     if not alignment.applied:
         if not settings.allow_unaligned:
             blank = np.zeros_like(original_work)
@@ -155,7 +164,7 @@ def compare(
             inliers=0,
             inlier_ratio=0.0,
             confidence=0.0,
-            message="Compared without alignment. Frames may not match.",
+            message="These could not be lined up.",
         )
 
     report("normalize", 55)
@@ -188,7 +197,7 @@ def _identical(original: np.ndarray, settings: Settings, report) -> CompareResul
     work = _resize_long_edge(original, settings.working_edge)
     report("done", 100)
     return CompareResult(
-        alignment=Alignment("identical", True, 0, 1.0, 1.0, "The two files match."),
+        alignment=Alignment("identical", True, 0, 1.0, 1.0, "These already share a frame."),
         working_width=int(work.shape[1]),
         working_height=int(work.shape[0]),
         source_original=(int(original.shape[1]), int(original.shape[0])),
@@ -225,7 +234,7 @@ def _aspect(rgb: np.ndarray) -> float:
 
 def _align(original: np.ndarray, comparison: np.ndarray):
     """Pick the warp that leaves the smallest lighting-normalized residual."""
-    message = "These photos could not be aligned. Try photos of the same scene, or compare without alignment."
+    message = "These could not be lined up."
     failed = Alignment("none", False, 0, 0.0, 0.0, message)
     candidates: list[tuple[float, np.ndarray, np.ndarray, Alignment]] = []
 
@@ -242,7 +251,7 @@ def _align(original: np.ndarray, comparison: np.ndarray):
         homography = _scale_homography(homography, orig_small, original, comp_small, comparison)
         aligned, valid = _warp_perspective(comparison, homography, original.shape)
         if _valid_fraction(valid) >= 0.4:
-            info = Alignment(name, True, inliers, ratio, ratio, "")
+            info = Alignment(name, True, inliers, ratio, ratio, "These were lined up.")
             candidates.append((_residual(original, aligned, valid), aligned, valid, info))
 
     if abs(_aspect(original) - _aspect(comparison)) <= 0.02:
@@ -257,7 +266,7 @@ def _align(original: np.ndarray, comparison: np.ndarray):
             warp = _scale_affine(warp, orig_small, original, comparison)
             aligned, valid = _warp_affine(comparison, warp, original.shape)
             if _valid_fraction(valid) >= 0.4:
-                info = Alignment("ecc", True, 0, 0.0, confidence, "")
+                info = Alignment("ecc", True, 0, 0.0, confidence, "These were lined up.")
                 candidates.append((_residual(original, aligned, valid), aligned, valid, info))
         phase = _phase_shift(_gray(orig_small), _gray(matched))
         if phase is not None and phase[0] >= 0.25:
@@ -265,7 +274,7 @@ def _align(original: np.ndarray, comparison: np.ndarray):
             warp = _scale_translation(shift, orig_small, original, comparison)
             aligned, valid = _warp_affine(comparison, warp, original.shape)
             if _valid_fraction(valid) >= 0.4:
-                info = Alignment("phase", True, 0, 0.0, confidence, "")
+                info = Alignment("phase", True, 0, 0.0, confidence, "These were lined up.")
                 candidates.append((_residual(original, aligned, valid), aligned, valid, info))
 
     if not candidates:
@@ -280,15 +289,8 @@ def _align(original: np.ndarray, comparison: np.ndarray):
     if not scored:
         scored = [item for item in candidates if item[3].method == "identity"]
     score, aligned, valid, info = min(scored, key=lambda item: item[0])
-    if info.method == "identity" and score > 28:
-        info = Alignment(
-            "identity",
-            True,
-            0,
-            1.0,
-            1.0,
-            "Compared in place. The frames already share a pixel grid.",
-        )
+    if info.method == "identity":
+        info = Alignment("identity", True, 0, 1.0, 1.0, "These already share a frame.")
     return aligned, valid, info
 
 
@@ -436,6 +438,14 @@ def _valid_fraction(valid: np.ndarray) -> float:
     return float(valid.mean()) / 255.0
 
 
+def _in_place(original: np.ndarray, comparison: np.ndarray):
+    if original.shape[:2] == comparison.shape[:2]:
+        valid = cv2.erode(np.full(original.shape[:2], 255, np.uint8), np.ones((3, 3), np.uint8), iterations=1)
+        return comparison.copy(), valid, Alignment("identity", True, 0, 1.0, 1.0, "Compared in place.")
+    aligned, valid = _letterbox(comparison, original.shape[0], original.shape[1])
+    return aligned, valid, Alignment("none", False, 0, 0.0, 0.0, "Compared in place. The frames are different sizes.")
+
+
 def _letterbox(comparison: np.ndarray, out_height: int, out_width: int):
     height, width = comparison.shape[:2]
     scale = min(out_width / width, out_height / height)
@@ -478,14 +488,34 @@ def _thresholds(sensitivity: int, ignore_lighting: bool) -> tuple[int, int]:
     return lightness, color
 
 
+def _blur_size(noise: int) -> int:
+    amount = min(100, max(0, int(noise)))
+    if amount < 34:
+        return 3
+    if amount < 67:
+        return 5
+    return 9
+
+
+def _minimum_area(height: int, width: int, noise: int) -> int:
+    amount = min(100, max(0, int(noise)))
+    pixels = height * width
+    if amount < 34:
+        return max(16, int(0.00001 * pixels))
+    if amount < 67:
+        return max(64, int(0.00004 * pixels))
+    return max(160, int(0.00012 * pixels))
+
+
 def _difference_mask(original, aligned, valid, settings: Settings):
     original_lab = cv2.cvtColor(original, cv2.COLOR_RGB2LAB)
     aligned_lab = cv2.cvtColor(aligned, cv2.COLOR_RGB2LAB)
     if settings.ignore_lighting:
         aligned_lab[:, :, 0] = _match_channel(aligned_lab[:, :, 0], original_lab[:, :, 0])
-    lightness = cv2.GaussianBlur(cv2.absdiff(original_lab[:, :, 0], aligned_lab[:, :, 0]), (5, 5), 0)
-    channel_a = cv2.GaussianBlur(cv2.absdiff(original_lab[:, :, 1], aligned_lab[:, :, 1]), (5, 5), 0)
-    channel_b = cv2.GaussianBlur(cv2.absdiff(original_lab[:, :, 2], aligned_lab[:, :, 2]), (5, 5), 0)
+    blur = _blur_size(settings.noise)
+    lightness = cv2.GaussianBlur(cv2.absdiff(original_lab[:, :, 0], aligned_lab[:, :, 0]), (blur, blur), 0)
+    channel_a = cv2.GaussianBlur(cv2.absdiff(original_lab[:, :, 1], aligned_lab[:, :, 1]), (blur, blur), 0)
+    channel_b = cv2.GaussianBlur(cv2.absdiff(original_lab[:, :, 2], aligned_lab[:, :, 2]), (blur, blur), 0)
     limit_l, limit_c = _thresholds(settings.sensitivity, settings.ignore_lighting)
     mask = ((lightness > limit_l) | (channel_a > limit_c) | (channel_b > limit_c)).astype(np.uint8) * 255
     mask[valid < 128] = 0
@@ -508,7 +538,7 @@ def _apply_exclude(mask: np.ndarray, exclude) -> None:
 
 def _regions(mask: np.ndarray, lightness: np.ndarray, settings: Settings):
     height, width = mask.shape[:2]
-    minimum = max(64, int(0.00004 * height * width))
+    minimum = _minimum_area(height, width, settings.noise)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     grouped = cv2.dilate(mask, kernel, iterations=2)
     contours, _ = cv2.findContours(grouped, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)

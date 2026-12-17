@@ -1,5 +1,13 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
+import { useEffect, useRef, useState, type Dispatch, type MutableRefObject, type PointerEvent as ReactPointerEvent, type SetStateAction } from "react"
 import type { ExcludeRect, Mode, Region } from "./types"
+
+type SharedView = {
+  zoom: number
+  focus: { x: number; y: number } | null
+  setZoom: Dispatch<SetStateAction<number>>
+  setFocus: Dispatch<SetStateAction<{ x: number; y: number } | null>>
+  moved: MutableRefObject<boolean>
+}
 
 type ViewProps = {
   mode: Mode
@@ -14,6 +22,7 @@ type ViewProps = {
   excludeSourceUrl: string | null
   excludeRects: ExcludeRect[]
   onExcludeRects: (rects: ExcludeRect[]) => void
+  strength: number
 }
 
 export function Viewer(props: ViewProps) {
@@ -26,20 +35,14 @@ export function Viewer(props: ViewProps) {
       />
     )
   }
+  if (props.mode === "side" && props.overlayUrl && props.comparisonUrl) {
+    return <LinkedReview {...props} />
+  }
   if (props.mode === "side") {
     return (
-      <div className={props.overlayUrl ? "split three view" : "split view"}>
+      <div className="split view">
         <Pane label="Original" src={props.originalUrl} />
         <Pane label="Comparison" src={props.comparisonUrl} />
-        {props.overlayUrl && (
-          <Pane
-            label="Highlighted"
-            src={props.overlayUrl}
-            regions={props.regions}
-            selectedId={props.selectedId}
-            onSelect={props.onSelect}
-          />
-        )}
       </div>
     )
   }
@@ -66,18 +69,47 @@ export function Viewer(props: ViewProps) {
   )
 }
 
+function LinkedReview(props: ViewProps) {
+  const [zoom, setZoom] = useState(1)
+  const [focus, setFocus] = useState<{ x: number; y: number } | null>(null)
+  const moved = useRef(false)
+  const shared: SharedView = { zoom, focus, setZoom, setFocus, moved }
+  return (
+    <div className="split three view">
+      <Pane label="Original" src={props.originalUrl} shared={shared} />
+      <Pane label="Comparison" src={props.comparisonUrl} shared={shared} />
+      <Pane
+        label="Highlighted"
+        src={props.comparisonUrl}
+        coverSrc={props.overlayUrl}
+        coverOpacity={props.strength / 100}
+        regions={props.regions}
+        selectedId={props.selectedId}
+        onSelect={props.onSelect}
+        shared={shared}
+      />
+    </div>
+  )
+}
+
 function Pane({
   label,
   src,
   regions = [],
   selectedId = null,
   onSelect,
+  shared,
+  coverSrc = null,
+  coverOpacity = 1,
 }: {
   label: string
   src: string | null
   regions?: Region[]
   selectedId?: number | null
   onSelect?: (id: number) => void
+  shared?: SharedView
+  coverSrc?: string | null
+  coverOpacity?: number
 }) {
   return (
     <figure className="pane">
@@ -87,7 +119,16 @@ function Pane({
           <p>{label} will show up here.</p>
         </section>
       ) : (
-        <Stage src={src} label={label} regions={regions} selectedId={selectedId} onSelect={onSelect} />
+        <Stage
+          src={src}
+          label={label}
+          regions={regions}
+          selectedId={selectedId}
+          onSelect={onSelect}
+          shared={shared}
+          coverSrc={coverSrc}
+          coverOpacity={coverOpacity}
+        />
       )}
     </figure>
   )
@@ -99,20 +140,29 @@ function Stage({
   regions,
   selectedId,
   onSelect,
+  shared,
+  coverSrc,
+  coverOpacity = 1,
 }: {
   src: string
   label: string
   regions: Region[]
   selectedId: number | null
   onSelect?: (id: number) => void
+  shared?: SharedView
+  coverSrc?: string | null
+  coverOpacity?: number
 }) {
   const stageRef = useRef<HTMLDivElement>(null)
   const [natural, setNatural] = useState({ width: 0, height: 0 })
   const [fit, setFit] = useState(1)
   const [zoom, setZoom] = useState(1)
   const [pan, setPan] = useState({ x: 0, y: 0 })
-  const drag = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null)
+  const [frame, setFrame] = useState({ width: 0, height: 0 })
+  const drag = useRef<{ x: number; y: number; panX: number; panY: number; focusX: number; focusY: number } | null>(null)
   const moved = useRef(false)
+  const live = useRef({ shared, fit, natural })
+  live.current = { shared, fit, natural }
 
   useEffect(() => {
     moved.current = false
@@ -124,6 +174,7 @@ function Stage({
     const measure = () => {
       const rect = stage.getBoundingClientRect()
       const next = Math.min(rect.width / natural.width, rect.height / natural.height)
+      setFrame({ width: rect.width, height: rect.height })
       setFit(next > 0 && Number.isFinite(next) ? next : 1)
     }
     measure()
@@ -156,12 +207,19 @@ function Stage({
     )
     const cx = region.x + region.width / 2
     const cy = region.y + region.height / 2
-    setZoom(Number.isFinite(target) ? target : 1)
+    const nextZoom = Number.isFinite(target) ? target : 1
+    if (shared) {
+      shared.moved.current = true
+      shared.setZoom(nextZoom)
+      shared.setFocus({ x: cx, y: cy })
+      return
+    }
+    setZoom(nextZoom)
     setPan({
-      x: rect.width / 2 - target * cx * fit,
-      y: rect.height / 2 - target * cy * fit,
+      x: rect.width / 2 - nextZoom * cx * fit,
+      y: rect.height / 2 - nextZoom * cy * fit,
     })
-  }, [selectedId, regions, natural, fit])
+  }, [selectedId, regions, natural, fit, shared])
 
   useEffect(() => {
     const stage = stageRef.current
@@ -171,6 +229,24 @@ function Stage({
       const rect = stage.getBoundingClientRect()
       const cursorX = event.clientX - rect.left
       const cursorY = event.clientY - rect.top
+      const current = live.current
+      if (current.shared && current.fit > 0 && current.natural.width > 0) {
+        const link = current.shared
+        const oldZoom = link.zoom
+        const next = Math.min(8, Math.max(1, oldZoom * (event.deltaY < 0 ? 1.1 : 1 / 1.1)))
+        const point = link.focus ?? { x: current.natural.width / 2, y: current.natural.height / 2 }
+        const panX = rect.width / 2 - oldZoom * current.fit * point.x
+        const panY = rect.height / 2 - oldZoom * current.fit * point.y
+        const imageX = (cursorX - panX) / (oldZoom * current.fit)
+        const imageY = (cursorY - panY) / (oldZoom * current.fit)
+        link.moved.current = true
+        link.setZoom(next)
+        link.setFocus({
+          x: (rect.width / 2 - cursorX) / (next * current.fit) + imageX,
+          y: (rect.height / 2 - cursorY) / (next * current.fit) + imageY,
+        })
+        return
+      }
       moved.current = true
       setZoom((current) => {
         const next = Math.min(8, Math.max(1, current * (event.deltaY < 0 ? 1.1 : 1 / 1.1)))
@@ -186,6 +262,14 @@ function Stage({
     return () => stage.removeEventListener("wheel", onWheel)
   }, [])
 
+  const focusPoint = shared ? (shared.focus ?? { x: natural.width / 2, y: natural.height / 2 }) : null
+  const viewZoom = shared ? shared.zoom : zoom
+  const viewPan = focusPoint
+    ? {
+        x: frame.width / 2 - viewZoom * fit * focusPoint.x,
+        y: frame.height / 2 - viewZoom * fit * focusPoint.y,
+      }
+    : pan
   const worldWidth = natural.width * fit
   const worldHeight = natural.height * fit
 
@@ -196,11 +280,20 @@ function Stage({
       aria-label={label}
       onPointerDown={(event) => {
         moved.current = true
-        drag.current = { x: event.clientX, y: event.clientY, panX: pan.x, panY: pan.y }
+        const point = shared?.focus ?? { x: natural.width / 2, y: natural.height / 2 }
+        drag.current = { x: event.clientX, y: event.clientY, panX: viewPan.x, panY: viewPan.y, focusX: point.x, focusY: point.y }
         event.currentTarget.setPointerCapture(event.pointerId)
       }}
       onPointerMove={(event) => {
         if (!drag.current) return
+        if (shared) {
+          shared.moved.current = true
+          shared.setFocus({
+            x: drag.current.focusX - (event.clientX - drag.current.x) / (shared.zoom * fit),
+            y: drag.current.focusY - (event.clientY - drag.current.y) / (shared.zoom * fit),
+          })
+          return
+        }
         setPan({
           x: drag.current.panX + event.clientX - drag.current.x,
           y: drag.current.panY + event.clientY - drag.current.y,
@@ -215,7 +308,7 @@ function Stage({
         style={{
           width: worldWidth || undefined,
           height: worldHeight || undefined,
-          transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+          transform: `translate(${viewPan.x}px, ${viewPan.y}px) scale(${viewZoom})`,
         }}
       >
         <img
@@ -226,6 +319,7 @@ function Stage({
             setNatural({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })
           }}
         />
+        {coverSrc && <img className="cover" src={coverSrc} alt="" draggable={false} style={{ opacity: coverOpacity }} />}
         {regions.length > 0 && natural.width > 0 && (
           <svg viewBox={`0 0 ${natural.width} ${natural.height}`} preserveAspectRatio="none">
             {regions.map((region) => (

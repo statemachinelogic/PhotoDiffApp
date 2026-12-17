@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 import threading
 import time
 import uuid
+from dataclasses import replace
 
 import cv2
 import numpy as np
 
-from photodiff.engine import CompareResult, ImageRejected, Settings, compare
+from photodiff.engine import CompareCancelled, CompareResult, ImageRejected, Settings, compare
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +32,7 @@ class JobStore:
         with self._lock:
             self._jobs.clear()
 
-    def create(self, original: bytes, comparison: bytes, settings: Settings) -> dict:
+    def create(self, original: bytes, comparison: bytes, settings: Settings, session: str) -> dict:
         with self._lock:
             self._purge()
             active = sum(1 for job in self._jobs.values() if job["status"] in {"queued", "running"})
@@ -39,12 +41,14 @@ class JobStore:
             job_id = uuid.uuid4().hex
             job = {
                 "id": job_id,
+                "session": session,
                 "status": "queued",
                 "stage": "queued",
                 "percent": 0,
                 "error": None,
                 "result": None,
                 "images": {},
+                "cancel": False,
                 "created": time.time(),
             }
             self._jobs[job_id] = job
@@ -56,54 +60,118 @@ class JobStore:
         ).start()
         return self._public(job)
 
-    def get(self, job_id: str) -> dict | None:
+    def get(self, job_id: str, session: str) -> dict | None:
         with self._lock:
             self._purge()
-            job = self._jobs.get(job_id)
+            job = self._owned(job_id, session)
             return None if job is None else self._public(job)
 
-    def image(self, job_id: str, name: str) -> bytes | None:
+    def image(self, job_id: str, name: str, session: str) -> bytes | None:
         with self._lock:
             self._purge()
-            job = self._jobs.get(job_id)
-            if job is None or job["status"] != "done":
+            job = self._owned(job_id, session)
+            if job is None or job["status"] not in {"running", "done"}:
                 return None
-            data = job["images"].get(name)
-            return data
+            return job["images"].get(name)
+
+    def delete(self, job_id: str, session: str) -> bool:
+        with self._lock:
+            job = self._owned(job_id, session)
+            if job is None:
+                return False
+            job["cancel"] = True
+            job["images"] = {}
+            job["result"] = None
+            del self._jobs[job_id]
+            logger.info("job %s deleted", job_id[:8])
+            return True
+
+    def cancel(self, job_id: str, session: str) -> bool:
+        with self._lock:
+            job = self._owned(job_id, session)
+            if job is None:
+                return False
+            job["cancel"] = True
+            if job["status"] != "running" and job["status"] != "queued":
+                job["images"] = {}
+                job["result"] = None
+                job["status"] = "cancelled"
+                job["stage"] = "cancelled"
+            logger.info("job %s cancel requested", job_id[:8])
+            return True
 
     def _run(self, job_id: str, original: bytes, comparison: bytes, settings: Settings) -> None:
         def progress(stage: str, percent: int) -> None:
             with self._lock:
                 job = self._jobs.get(job_id)
-                if job is None or job["status"] == "error":
-                    return
+                if job is None or job.get("cancel"):
+                    raise CompareCancelled()
                 job["status"] = "running"
                 job["stage"] = stage
                 job["percent"] = percent
 
         try:
-            progress("decode", 1)
-            result = compare(original, comparison, settings, progress)
-            images = _encode(result)
-            payload = _payload(result, settings)
-            with self._lock:
-                job = self._jobs[job_id]
-                job["images"] = images
-                job["result"] = payload
-                job["status"] = "done"
-                job["stage"] = "done"
-                job["percent"] = 100
-            logger.info("job %s finished stage=done regions=%s", job_id, len(result.regions))
+            passes = ["fast"] if settings.working == "fast" else ["fast", settings.working]
+            for index, size in enumerate(passes):
+                final = index == len(passes) - 1
+                result = compare(original, comparison, replace(settings, working=size), progress)
+                images = _encode(result)
+                region_count = len(result.regions)
+                payload = _payload(result, replace(settings, working=size))
+                payload["preview"] = not final
+                del result
+                with self._lock:
+                    job = self._jobs.get(job_id)
+                    if job is None or job.get("cancel"):
+                        raise CompareCancelled()
+                    job["images"] = images
+                    job["result"] = payload
+                    if final:
+                        job["status"] = "done"
+                        job["stage"] = "done"
+                        job["percent"] = 100
+                    else:
+                        job["status"] = "running"
+                        job["stage"] = "preview"
+                        job["percent"] = 55
+                logger.info(
+                    "job %s stage=%s regions=%s",
+                    job_id[:8],
+                    "done" if final else "preview",
+                    region_count,
+                )
+            del original, comparison
+        except CompareCancelled:
+            self._wipe(job_id, "cancelled")
+            logger.info("job %s stage=cancelled", job_id[:8])
         except ImageRejected as exc:
-            logger.info("job %s rejected (%s)", job_id, type(exc).__name__)
+            logger.info("job %s rejected (%s)", job_id[:8], type(exc).__name__)
             self._fail(
                 job_id,
                 "rejected",
                 "One of the files was rejected. Use a JPEG or PNG under the size limit.",
             )
         except Exception as exc:
-            logger.exception("job %s failed (%s)", job_id, type(exc).__name__)
+            logger.error("job %s failed (%s)", job_id[:8], type(exc).__name__)
             self._fail(job_id, "failed", "Comparison failed. Try again with different photos.")
+
+    def _owned(self, job_id: str, session: str) -> dict | None:
+        job = self._jobs.get(job_id)
+        stored = (job or {}).get("session") or ""
+        if job is None or len(stored) != len(session) or not hmac.compare_digest(stored, session):
+            return None
+        return job
+
+    def _wipe(self, job_id: str, status: str) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            job["images"] = {}
+            job["result"] = None
+            job["status"] = status
+            job["stage"] = status
+            job["percent"] = 0
 
     def _fail(self, job_id: str, code: str, message: str) -> None:
         with self._lock:
@@ -189,5 +257,7 @@ def _payload(result: CompareResult, settings: Settings) -> dict:
             "ignore_lighting": settings.ignore_lighting,
             "working": settings.working,
             "allow_unaligned": settings.allow_unaligned,
+            "alignment_mode": settings.alignment_mode,
+            "noise": settings.noise,
         },
     }

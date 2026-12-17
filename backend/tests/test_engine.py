@@ -145,6 +145,32 @@ def test_exif_orientation_is_applied():
     assert decoded[:8, :, 0].mean() > 120
 
 
+def test_in_place_skips_a_warp():
+    big = texture(240, 220, seed=12)
+    original = big[10:190, 10:190]
+    comparison = big[30:210, 10:190]
+    result = compare(png(original), png(comparison), Settings(alignment_mode="in_place"))
+    assert result.alignment.method == "identity"
+    assert result.alignment.message == "Compared in place."
+    assert area_of(result) > 0.15 * original.shape[0] * original.shape[1]
+
+
+def test_noise_suppresses_jpeg_grit_and_keeps_a_real_change():
+    original = texture(180, 180, seed=11)
+    encoded = io.BytesIO()
+    Image.fromarray(original).save(encoded, format="JPEG", quality=40)
+    recompressed = np.asarray(Image.open(io.BytesIO(encoded.getvalue())).convert("RGB"))
+    fine = compare(png(original), png(recompressed), Settings(noise=0, sensitivity=100, ignore_lighting=False))
+    quiet = compare(png(original), png(recompressed), Settings(noise=100, sensitivity=100, ignore_lighting=False))
+    assert area_of(quiet) < area_of(fine)
+    edited = recompressed.copy()
+    edited[40:110, 50:130] = (8, 8, 8)
+    found = compare(png(original), png(edited), Settings(noise=50, sensitivity=80))
+    assert found.regions
+    largest = max(found.regions, key=lambda region: region.area)
+    assert overlaps(largest, 50, 40, 80, 70)
+
+
 def test_rejects_a_non_image_and_an_oversized_file():
     try:
         decode_image(b"not an image", Settings())
