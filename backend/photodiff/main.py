@@ -373,6 +373,7 @@ def read_report(job_id: str, request: Request, body: ReportRequest):
 
 
 @app.get("/")
+@app.get("/help")
 def index():
     page = DIST / "index.html"
     if page.is_file():

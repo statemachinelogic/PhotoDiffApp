@@ -49,6 +49,15 @@ def wait(api: TestClient, job_id: str) -> dict:
     raise AssertionError("job did not finish")
 
 
+def test_help_page_uses_the_app_shell():
+    response = client().get("/help")
+    assert response.status_code == 200
+    if "text/html" in response.headers["content-type"]:
+        assert "PhotoDiff" in response.text
+    else:
+        assert response.json()["service"] == "photodiff"
+
+
 def test_health_sets_security_headers():
     response = client().get("/api/health")
     assert response.status_code == 200
