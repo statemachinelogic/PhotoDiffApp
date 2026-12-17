@@ -1,0 +1,121 @@
+import io
+import threading
+import time
+
+import numpy as np
+from fastapi.testclient import TestClient
+from PIL import Image
+
+import photodiff.jobs as jobs
+import photodiff.main as main
+from photodiff.engine import compare
+from tests.test_engine import texture
+
+
+def png(array: np.ndarray) -> bytes:
+    buffer = io.BytesIO()
+    Image.fromarray(array, mode="RGB").save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def client() -> TestClient:
+    main.store.clear()
+    return TestClient(main.app)
+
+
+def post_job(api: TestClient, original: bytes, comparison: bytes, **fields):
+    data = {"sensitivity": "60", "ignore_lighting": "true", "working": "fast", "allow_unaligned": "false", "exclude": "[]"}
+    data.update(fields)
+    return api.post(
+        "/api/jobs",
+        files={
+            "original": ("original.png", original, "image/png"),
+            "comparison": ("comparison.png", comparison, "image/png"),
+        },
+        data=data,
+    )
+
+
+def wait(api: TestClient, job_id: str) -> dict:
+    for _ in range(80):
+        body = api.get(f"/api/jobs/{job_id}").json()
+        if body["status"] in {"done", "error"}:
+            return body
+        time.sleep(0.05)
+    raise AssertionError("job did not finish")
+
+
+def test_health_sets_security_headers():
+    response = client().get("/api/health")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["x-frame-options"] == "DENY"
+
+
+def test_compare_job_returns_overlay_and_pdf():
+    original = texture(160, 160, seed=8)
+    comparison = original.copy()
+    comparison[40:90, 50:110] = (8, 8, 8)
+    api = client()
+    created = post_job(api, png(original), png(comparison))
+    assert created.status_code == 202
+    job_id = created.json()["id"]
+    finished = wait(api, job_id)
+    assert finished["status"] == "done"
+    assert finished["result"]["alignment"]["applied"] is True
+    assert finished["result"]["differences"]
+    overlay = api.get(f"/api/jobs/{job_id}/overlay.webp")
+    assert overlay.status_code == 200
+    assert overlay.headers["content-type"] == "image/webp"
+    region_id = finished["result"]["differences"][0]["id"]
+    crop = api.get(f"/api/jobs/{job_id}/crops/{region_id}.webp")
+    assert crop.status_code == 200
+    report = api.post(
+        f"/api/jobs/{job_id}/report.pdf",
+        json={"name": "Ada", "image_name": "Door", "summary": "Scratch on the rail", "location": "Lab"},
+    )
+    assert report.status_code == 200
+    assert report.content.startswith(b"%PDF")
+
+
+def test_text_upload_finishes_as_rejected():
+    api = client()
+    created = post_job(api, b"hello", png(texture(40, 40, seed=1)))
+    assert created.status_code == 202
+    finished = wait(api, created.json()["id"])
+    assert finished["status"] == "error"
+    assert finished["error"]["code"] == "rejected"
+
+
+def test_unknown_job_is_404():
+    response = client().get("/api/jobs/missing")
+    assert response.status_code == 404
+
+
+def test_busy_queue_returns_429(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow(original, comparison, settings, progress=None):
+        started.set()
+        assert release.wait(5)
+        return compare(original, comparison, settings, progress)
+
+    monkeypatch.setattr(jobs, "compare", slow)
+    previous = main.store
+    main.store = jobs.JobStore(max_concurrent=1, ttl_seconds=60)
+    api = TestClient(main.app)
+    image = png(texture(48, 48, seed=2))
+    try:
+        first = post_job(api, image, image)
+        assert first.status_code == 202
+        assert started.wait(2)
+        second = post_job(api, image, image)
+        assert second.status_code == 429
+        assert second.json()["detail"]["code"] == "busy"
+        release.set()
+        wait(api, first.json()["id"])
+    finally:
+        release.set()
+        main.store = previous
