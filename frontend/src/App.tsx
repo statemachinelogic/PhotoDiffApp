@@ -267,6 +267,9 @@ export function App() {
           <p className="brand">PhotoDiff</p>
           <p className="tag">Compare two photos and mark what changed.</p>
         </div>
+        <a className="repo-link" href="https://github.com/statemachinelogic/PhotoDiffApp" target="_blank" rel="noreferrer">
+          Source on GitHub
+        </a>
         <div className="header-actions">
           {running && (
             <button type="button" onClick={() => void stopCompare()}>
