@@ -449,22 +449,28 @@ def test_third_upload_is_refused_before_the_body_is_kept():
         main.release_upload()
 
 
-def test_dropped_upload_frees_the_slot():
+def test_disconnect_message_frees_the_slot():
+    calls = {"n": 0}
+
     async def receive():
-        raise ConnectionResetError("dropped")
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"type": "http.request", "body": b"partial", "more_body": True}
+        return {"type": "http.disconnect"}
 
     async def send(message):
         return None
 
     async def exercise():
         middleware = main.BodyLimitMiddleware(main.app)
-        try:
-            await middleware({"type": "http", "method": "POST", "path": "/api/jobs"}, receive, send)
-        except ConnectionResetError:
-            return
+        await asyncio.wait_for(
+            middleware({"type": "http", "method": "POST", "path": "/api/jobs"}, receive, send),
+            timeout=1,
+        )
 
     main._uploads_held = 0
     asyncio.run(exercise())
+    assert calls["n"] == 2
     assert main._uploads_held == 0
     assert main.acquire_upload()
     main.release_upload()

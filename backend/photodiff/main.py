@@ -592,14 +592,16 @@ class BodyLimitMiddleware:
         if not acquire_upload():
             await _send_raw(send, 429, b'{"detail":{"code":"busy","message":"The server is busy. Try again in a moment."}}')
             return
+        held = True
         try:
             chunks = []
             total = 0
             limit = body_limit(path)
             while True:
                 message = await receive()
+                if message["type"] == "http.disconnect":
+                    return
                 if message["type"] != "http.request":
-                    chunks.append(message)
                     continue
                 body = message.get("body") or b""
                 total += len(body)
@@ -609,6 +611,8 @@ class BodyLimitMiddleware:
                 chunks.append(message)
                 if not message.get("more_body", False):
                     break
+            release_upload()
+            held = False
             index = 0
 
             async def replay():
@@ -621,7 +625,8 @@ class BodyLimitMiddleware:
 
             await self.app(scope, replay, send)
         finally:
-            release_upload()
+            if held:
+                release_upload()
 
 
 app.add_middleware(BodyLimitMiddleware)

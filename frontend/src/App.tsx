@@ -223,9 +223,10 @@ export function App() {
   }
 
   async function clearPhotos() {
-    const id = jobIdRef.current
     abortRef.current?.abort()
-    if (id) await deleteJob(id)
+    const ids = new Set(batch.map((item) => item.id))
+    if (jobIdRef.current) ids.add(jobIdRef.current)
+    await Promise.all([...ids].map((id) => deleteJob(id)))
     jobIdRef.current = null
     setOriginal(null)
     setComparison(null)
