@@ -11,7 +11,7 @@ The previous Tkinter script remains in git history at tag `desktop-v1` (`aa19af7
 
 ## Run it locally
 
-Python 3.10 or newer, and Node 22 for the browser UI. On Debian, the OpenCV wheel needs `libglib2.0-0`.
+Python 3.11 or newer, and Node 22 for the browser UI. On Debian, the OpenCV wheel needs `libglib2.0-0`. Pillow 13, FastAPI 0.168, and Uvicorn 0.57 require 3.11.
 
 From this directory, in one terminal:
 
