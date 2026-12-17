@@ -1,6 +1,6 @@
 # Using PhotoDiff
 
-Open the app, drop two photos, and press Compare. The original stays on the left side of the review. The comparison and the red highlight sit with it. Zoom and pan stay linked across the three photos.
+Open the app, drop two photos, and press Compare. The original stays on the left side of the review. The comparison and the red highlight sit with it. Zoom and pan stay linked across the three photos. The center of the top banner links to the source repository on GitHub.
 
 ## Photos
 
