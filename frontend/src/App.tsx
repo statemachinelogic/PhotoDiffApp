@@ -276,6 +276,9 @@ export function App() {
           <a className="repo-link" href="https://github.com/statemachinelogic/PhotoDiffApp" target="_blank" rel="noreferrer">
             Source on GitHub
           </a>
+          <a className="repo-link" href="https://www.statemachinelogicllc.com" target="_blank" rel="noreferrer">
+            State Machine Logic
+          </a>
         </div>
         <div className="header-actions">
           {running && (
