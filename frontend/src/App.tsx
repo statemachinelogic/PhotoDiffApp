@@ -93,7 +93,7 @@ export function App() {
         if (!abort.signal.aborted) setJob(current)
       }
       if (current.status === "error") setNotice(current.error?.message ?? "Comparison failed.")
-      if (current.status === "done") setMode(current.result?.differences.length ? "boxes" : "side")
+      if (current.status === "done") setMode("side")
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Comparison failed.")
     }
@@ -193,7 +193,7 @@ export function App() {
         <div className="toolbar">
           {(["side", "wipe", "heat", "boxes"] as Mode[]).map((item) => (
             <button key={item} className={mode === item && !excludeMode ? "on" : ""} onClick={() => { setMode(item); setExcludeMode(false) }}>
-              {item === "side" ? "Side by side" : item === "wipe" ? "Wipe" : item === "heat" ? "Heatmap" : "Boxes"}
+              {item === "side" ? "Review" : item === "wipe" ? "Wipe" : item === "heat" ? "Heatmap" : "Highlight"}
             </button>
           ))}
         </div>
@@ -223,7 +223,7 @@ export function App() {
           selectedId={selectedId}
           onSelect={(id) => {
             setSelectedId(id)
-            setMode("boxes")
+            setMode("side")
             setExcludeMode(false)
           }}
           excludeMode={excludeMode}
@@ -240,7 +240,7 @@ export function App() {
         <ul>
           {regions.map((region) => (
             <li key={region.id}>
-              <button className={selectedId === region.id ? "selected" : ""} onClick={() => { setSelectedId(region.id); setMode("boxes"); setExcludeMode(false) }}>
+              <button className={selectedId === region.id ? "selected" : ""} onClick={() => { setSelectedId(region.id); setMode("side"); setExcludeMode(false) }}>
                 {job && <img src={cropUrl(job.id, region.id)} alt="" />}
                 <span>
                   <strong>#{region.id + 1}</strong>

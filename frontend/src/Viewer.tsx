@@ -28,9 +28,18 @@ export function Viewer(props: ViewProps) {
   }
   if (props.mode === "side") {
     return (
-      <div className="split">
+      <div className={props.overlayUrl ? "split three view" : "split view"}>
         <Pane label="Original" src={props.originalUrl} />
         <Pane label="Comparison" src={props.comparisonUrl} />
+        {props.overlayUrl && (
+          <Pane
+            label="Highlighted"
+            src={props.overlayUrl}
+            regions={props.regions}
+            selectedId={props.selectedId}
+            onSelect={props.onSelect}
+          />
+        )}
       </div>
     )
   }
@@ -38,16 +47,22 @@ export function Viewer(props: ViewProps) {
     return <Wipe originalUrl={props.originalUrl} overlayUrl={props.overlayUrl} />
   }
   if (props.mode === "heat") {
-    return <Pane label="Heatmap" src={props.heatmapUrl} />
+    return (
+      <div className="split view">
+        <Pane label="Heatmap" src={props.heatmapUrl} />
+      </div>
+    )
   }
   return (
-    <Pane
-      label="Changes"
-      src={props.overlayUrl}
-      regions={props.regions}
-      selectedId={props.selectedId}
-      onSelect={props.onSelect}
-    />
+    <div className="split view">
+      <Pane
+        label="Highlighted"
+        src={props.overlayUrl}
+        regions={props.regions}
+        selectedId={props.selectedId}
+        onSelect={props.onSelect}
+      />
+    </div>
   )
 }
 
@@ -64,21 +79,17 @@ function Pane({
   selectedId?: number | null
   onSelect?: (id: number) => void
 }) {
-  if (!src) {
-    return (
-      <section className="stage empty">
-        <p>{label} will show up here.</p>
-      </section>
-    )
-  }
   return (
-    <Stage
-      src={src}
-      label={label}
-      regions={regions}
-      selectedId={selectedId}
-      onSelect={onSelect}
-    />
+    <figure className="pane">
+      <figcaption>{label}</figcaption>
+      {!src ? (
+        <section className="stage empty">
+          <p>{label} will show up here.</p>
+        </section>
+      ) : (
+        <Stage src={src} label={label} regions={regions} selectedId={selectedId} onSelect={onSelect} />
+      )}
+    </figure>
   )
 }
 
@@ -101,6 +112,11 @@ function Stage({
   const [zoom, setZoom] = useState(1)
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const drag = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null)
+  const moved = useRef(false)
+
+  useEffect(() => {
+    moved.current = false
+  }, [src])
 
   useEffect(() => {
     const stage = stageRef.current
@@ -118,15 +134,15 @@ function Stage({
 
   useEffect(() => {
     const stage = stageRef.current
-    if (!stage || natural.width === 0) return
+    if (!stage || natural.width === 0 || fit <= 0 || moved.current || selectedId != null) return
     const rect = stage.getBoundingClientRect()
-    const nextFit = Math.min(rect.width / natural.width, rect.height / natural.height) || 1
+    if (rect.width < 2 || rect.height < 2) return
     setZoom(1)
     setPan({
-      x: (rect.width - natural.width * nextFit) / 2,
-      y: (rect.height - natural.height * nextFit) / 2,
+      x: (rect.width - natural.width * fit) / 2,
+      y: (rect.height - natural.height * fit) / 2,
     })
-  }, [src, natural])
+  }, [src, natural, fit, selectedId])
 
   useEffect(() => {
     if (selectedId == null) return
@@ -155,6 +171,7 @@ function Stage({
       const rect = stage.getBoundingClientRect()
       const cursorX = event.clientX - rect.left
       const cursorY = event.clientY - rect.top
+      moved.current = true
       setZoom((current) => {
         const next = Math.min(8, Math.max(1, current * (event.deltaY < 0 ? 1.1 : 1 / 1.1)))
         const scale = next / current
@@ -178,6 +195,7 @@ function Stage({
       ref={stageRef}
       aria-label={label}
       onPointerDown={(event) => {
+        moved.current = true
         drag.current = { x: event.clientX, y: event.clientY, panX: pan.x, panY: pan.y }
         event.currentTarget.setPointerCapture(event.pointerId)
       }}
@@ -236,13 +254,13 @@ function Wipe({ originalUrl, overlayUrl }: { originalUrl: string | null; overlay
   const [position, setPosition] = useState(55)
   if (!originalUrl || !overlayUrl) {
     return (
-      <section className="stage empty">
+      <section className="stage empty view">
         <p>Compare two photos to use the wipe.</p>
       </section>
     )
   }
   return (
-    <div className="wipe-layout">
+    <div className="wipe-layout view">
       <img className="wipe-photo" src={originalUrl} alt="Original" />
       <img className="wipe-photo top" src={overlayUrl} alt="Highlighted comparison" style={{ clipPath: `inset(0 0 0 ${position}%)` }} />
       <input
@@ -282,7 +300,7 @@ function ExcludeSurface({
 
   if (!url) {
     return (
-      <section className="stage empty">
+      <section className="stage empty view">
         <p>Upload a comparison photo, then draw rectangles over areas to ignore.</p>
       </section>
     )
@@ -290,7 +308,7 @@ function ExcludeSurface({
 
   const shown = draft ? [...rects, draft] : rects
   return (
-    <section className="stage exclude-stage">
+    <section className="stage exclude-stage view">
       <div
         className="exclude-wrap"
         ref={wrapRef}
