@@ -5,5 +5,5 @@ opencv-python-headless>=4.10,<5
 pillow>=13.0.0
 pillow-heif>=1.9.0
 numpy>=1.26
-fpdf2>=2.8.8
+fpdf2>=2.9.0
 python-multipart>=0.0.31
