@@ -37,8 +37,8 @@ header {
   padding: 0 18px;
   background: #16171b;
 }
+.banner-links { display: flex; gap: 8px; justify-self: center; }
 .repo-link {
-  justify-self: center;
   background: var(--accent);
   color: var(--ink);
   text-decoration: none;
@@ -47,6 +47,30 @@ header {
   padding: 8px 14px;
   white-space: nowrap;
 }
+.repo-link.on { outline: 2px solid var(--ink); outline-offset: 2px; }
+.help-page {
+  grid-column: 1 / -1;
+  overflow: auto;
+  background: var(--stage);
+  padding: 32px 20px 72px;
+}
+.help-page article { max-width: 720px; margin: 0 auto; }
+.help-kicker { margin: 0; color: var(--accent); font-weight: 600; letter-spacing: 0.04em; }
+.help-page h1 { margin: 6px 0 8px; font-size: 32px; }
+.help-lead { margin: 0 0 24px; font-size: 18px; }
+.help-page section { margin: 28px 0; }
+.help-page h2 { margin: 0 0 8px; font-size: 20px; }
+.help-page p, .help-page li, .help-page dd { color: #d7d7dc; line-height: 1.5; }
+.help-page ol, .help-page ul { padding-left: 1.2em; }
+.privacy {
+  background: #1c2433;
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+  padding: 16px 18px;
+}
+.help-page dt { margin-top: 12px; font-weight: 600; }
+.help-page dd { margin: 2px 0 0; }
+.help-back a { color: var(--accent); font-weight: 600; }
 .brand { margin: 0; font-size: 18px; letter-spacing: 0.04em; }
 .tag, .hint { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
 .primary, .report button, .drop {
@@ -187,6 +211,9 @@ main {
 
 @media (max-width: 980px) {
   .app { height: auto; grid-template-columns: 1fr; grid-template-rows: auto; }
+  header { grid-template-columns: 1fr; justify-items: center; padding: 12px 14px; }
+  .header-actions { justify-self: center; }
+  .banner-links { flex-wrap: wrap; justify-content: center; }
   main { min-height: 70vh; }
   .split, .split.three { grid-template-columns: 1fr; height: auto; }
   .pane { height: auto; }

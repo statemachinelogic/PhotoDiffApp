@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
 import { cancelJob, createBatch, createJob, cropUrl, deleteJob, downloadReport, imageUrl, rerunJob, stageLabel, watchJob } from "./api"
 import type { ExcludeRect, Job, Mode } from "./types"
+import { Help } from "./Help"
 import { Viewer } from "./Viewer"
 
 export function App() {
@@ -259,6 +260,7 @@ export function App() {
   const overlay = job && result ? imageUrl(job.id, "overlay", version) : null
   const heatmap = job && result ? imageUrl(job.id, "heatmap", version) : null
   const regions = result?.differences ?? []
+  const help = window.location.pathname === "/help"
 
   return (
     <div className="app">
@@ -267,9 +269,14 @@ export function App() {
           <p className="brand">PhotoDiff</p>
           <p className="tag">Compare two photos and mark what changed.</p>
         </div>
-        <a className="repo-link" href="https://github.com/statemachinelogic/PhotoDiffApp" target="_blank" rel="noreferrer">
-          Source on GitHub
-        </a>
+        <div className="banner-links">
+          <a className={help ? "repo-link on" : "repo-link"} href="/help">
+            Help
+          </a>
+          <a className="repo-link" href="https://github.com/statemachinelogic/PhotoDiffApp" target="_blank" rel="noreferrer">
+            Source on GitHub
+          </a>
+        </div>
         <div className="header-actions">
           {running && (
             <button type="button" onClick={() => void stopCompare()}>
@@ -281,6 +288,7 @@ export function App() {
           </button>
         </div>
       </header>
+      {help ? <Help /> : <>
       <aside className="side">
         <DropZone
           title="Original"
@@ -499,6 +507,7 @@ export function App() {
           )}
         </form>
       </aside>
+      </>}
     </div>
   )
 }
