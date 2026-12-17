@@ -1,14 +1,15 @@
 :root {
   color-scheme: dark;
   font-family: "Segoe UI", "Liberation Sans", sans-serif;
-  background: #0c141d;
-  color: #e7eef6;
-  --line: #2c4158;
-  --panel: #152433;
-  --accent: #4c9dff;
-  --ink: #061018;
-  --good: #7dcea0;
-  --muted: #93a8bd;
+  background: #111214;
+  color: #ececee;
+  --line: #2c2e34;
+  --panel: #191b20;
+  --accent: #6b93d6;
+  --ink: #f7f8fa;
+  --stage: #0e0f12;
+  --good: #8fbf9f;
+  --muted: #9b9ba4;
 }
 
 * { box-sizing: border-box; }
@@ -33,7 +34,7 @@ header {
   align-items: center;
   justify-content: space-between;
   padding: 0 18px;
-  background: #101b28;
+  background: #16171b;
 }
 .brand { margin: 0; font-size: 18px; letter-spacing: 0.04em; }
 .tag, .hint { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
@@ -43,7 +44,7 @@ header {
   border: 0;
   border-radius: 8px;
   padding: 10px 16px;
-  font-weight: 700;
+  font-weight: 600;
 }
 .primary:disabled, .report button:disabled { opacity: 0.45; cursor: default; }
 
@@ -59,7 +60,7 @@ main {
   flex-direction: column;
   min-height: 0;
   min-width: 0;
-  background: #09131c;
+  background: var(--stage);
 }
 
 .drop {
@@ -68,8 +69,8 @@ main {
   width: 100%;
   margin-bottom: 10px;
   background: transparent;
-  color: #e7eef6;
-  border: 1px dashed #4d6884;
+  color: inherit;
+  border: 1px dashed var(--line);
   text-align: left;
   font-weight: 500;
 }
@@ -78,7 +79,7 @@ main {
 .field, .check { display: grid; gap: 6px; margin: 12px 0; font-size: 14px; }
 .field input[type="range"] { width: 100%; accent-color: var(--accent); }
 .field select, .report input, .report textarea {
-  background: #0e1a26;
+  background: #141518;
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 8px;
@@ -96,12 +97,12 @@ main {
 }
 
 .toolbar { display: flex; gap: 8px; padding: 10px; }
-.toolbar button.on { border-color: var(--accent); color: #e7eef6; }
+.toolbar button.on { border-color: var(--accent); color: var(--ink); }
 .progress { display: grid; grid-template-columns: 160px 1fr; gap: 10px; align-items: center; padding: 0 12px 8px; font-size: 13px; }
-.progress div { height: 8px; background: #1c3146; border-radius: 99px; overflow: hidden; }
+.progress div { height: 8px; background: #2a2c32; border-radius: 99px; overflow: hidden; }
 .progress div span { display: block; height: 100%; background: var(--accent); }
 .banner, .alignment { margin: 0 12px 8px; font-size: 13px; }
-.banner { color: #b7d4f5; }
+.banner { color: #e3b2a8; }
 .banner.quiet, .alignment { color: var(--muted); }
 .view { flex: 1 1 auto; min-height: 0; min-width: 0; }
 .split { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; min-height: 0; height: 100%; padding: 0 8px 8px; }
@@ -116,12 +117,12 @@ main {
   height: auto;
   overflow: hidden;
   background:
-    linear-gradient(45deg, #12202e 25%, transparent 25%),
-    linear-gradient(-45deg, #12202e 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #12202e 75%),
-    linear-gradient(-45deg, transparent 75%, #12202e 75%);
+    linear-gradient(45deg, #1a1b20 25%, transparent 25%),
+    linear-gradient(-45deg, #1a1b20 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #1a1b20 75%),
+    linear-gradient(-45deg, transparent 75%, #1a1b20 75%);
   background-size: 24px 24px;
-  background-color: #09131c;
+  background-color: var(--stage);
   touch-action: none;
 }
 .stage.empty { display: grid; place-items: center; color: var(--muted); padding: 24px; text-align: center; }
@@ -129,7 +130,7 @@ main {
 .world img, .exclude-wrap img { width: 100%; height: 100%; display: block; user-select: none; }
 .world svg, .exclude-wrap svg { position: absolute; inset: 0; width: 100%; height: 100%; }
 .region { fill: transparent; stroke: var(--accent); stroke-width: 2; vector-effect: non-scaling-stroke; cursor: pointer; }
-.region.selected { stroke: #e7eef6; }
+.region.selected { stroke: #f4f4f5; }
 .wipe-layout { position: relative; height: 100%; min-height: 0; }
 .wipe-photo { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .wipe-range { position: absolute; left: 8%; right: 8%; bottom: 16px; accent-color: var(--accent); z-index: 1; }
@@ -145,7 +146,7 @@ main {
   grid-template-columns: 64px 1fr;
   gap: 8px;
   text-align: left;
-  background: #0e1a26;
+  background: #141518;
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 6px;
