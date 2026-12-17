@@ -147,6 +147,88 @@ def test_cancel_clears_images(monkeypatch):
     assert api.get(f"/api/jobs/{job_id}/overlay.webp").status_code == 404
 
 
+def test_chunked_body_over_the_cap_is_rejected():
+    previous = main.BODY_LIMIT["max"]
+    main.BODY_LIMIT["max"] = 1000
+    api = client()
+
+    def chunks():
+        yield b"a" * 700
+        yield b"b" * 700
+
+    try:
+        response = api.post("/api/jobs", content=chunks(), headers={"content-type": "application/octet-stream"})
+    finally:
+        main.BODY_LIMIT["max"] = previous
+    assert response.status_code == 413
+
+
+def test_bad_exclude_is_400():
+    api = client()
+    image = png(texture(32, 32, seed=6))
+    missing = post_job(api, image, image, exclude='[{"x": 0.1}]')
+    assert missing.status_code == 400
+    nan = post_job(api, image, image, exclude='[{"x": NaN, "y": 0, "width": 0.1, "height": 0.1}]')
+    assert nan.status_code == 400
+
+
+def test_tiff_is_rejected_and_heic_brand_is_not_a_generic_decode():
+    api = client()
+    tiff = io.BytesIO()
+    Image.fromarray(texture(16, 16, seed=7)).save(tiff, format="TIFF")
+    created = post_job(api, tiff.getvalue(), png(texture(16, 16, seed=7)))
+    finished = wait(api, created.json()["id"])
+    assert finished["status"] == "error"
+    assert finished["error"]["code"] == "rejected"
+    heic = b"\x00\x00\x00\x18ftypheic" + b"\x00" * 32
+    created = post_job(api, heic, png(texture(16, 16, seed=8)))
+    finished = wait(api, created.json()["id"])
+    assert finished["status"] == "error"
+    avif = b"\x00\x00\x00\x18ftypavif" + b"\x00" * 32
+    created = post_job(api, avif, png(texture(16, 16, seed=9)))
+    finished = wait(api, created.json()["id"])
+    assert finished["error"]["code"] == "rejected"
+
+
+def test_sse_emits_a_terminal_event():
+    api = client()
+    image = png(texture(40, 40, seed=10))
+    job_id = post_job(api, image, image).json()["id"]
+    with api.stream("GET", f"/api/jobs/{job_id}/events") as response:
+        body = "".join(response.iter_text())
+    assert "data: " in body
+    assert '"status": "done"' in body or '"status":"done"' in body
+
+
+def test_pdf_accepts_a_non_latin_name():
+    api = client()
+    image = png(texture(40, 40, seed=12))
+    job_id = post_job(api, image, image).json()["id"]
+    assert wait(api, job_id)["status"] == "done"
+    report = api.post(f"/api/jobs/{job_id}/report.pdf", json={"name": "José Álvarez", "summary": "東京"})
+    assert report.status_code == 200
+    assert report.content.startswith(b"%PDF")
+
+
+def test_cancelled_jobs_are_purged():
+    store = jobs.JobStore(ttl_seconds=0)
+    store._jobs["abc"] = {
+        "id": "abc",
+        "session": "session-token-value-123456",
+        "status": "cancelled",
+        "stage": "cancelled",
+        "percent": 0,
+        "error": None,
+        "result": None,
+        "images": {},
+        "original_bytes": b"",
+        "comparison_bytes": b"",
+        "created": 0,
+        "notify": threading.Event(),
+    }
+    assert store.get("abc", "session-token-value-123456") is None
+
+
 def test_unknown_job_is_404():
     response = client().get("/api/jobs/missing")
     assert response.status_code == 404

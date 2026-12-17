@@ -1,6 +1,8 @@
 # PhotoDiff
 
-PhotoDiff compares two photos in the browser. A Python service aligns the comparison photo onto the original, marks what changed, and builds a PDF report. Photos stay in memory for the comparison and are not written into the app's files or logs. Clear photos, or close the tab, to drop them immediately. Otherwise they expire after 15 minutes. A PDF exists only when you download it.
+PhotoDiff compares two photos in the browser. A Python service aligns the comparison photo onto the original, marks what changed, and builds a PDF report. Photos stay in memory for the comparison and are not written into the app's files or logs. Clear photos, or replacing a photo, drops them immediately. Closing the tab leaves them until the timer: 15 minutes locally, 2 minutes with `PHOTODIFF_PROFILE=public`. Reloading the page keeps the result. A PDF or ZIP exists only when you download it.
+
+Accepted photos are JPEG, PNG, WEBP, BMP, and HEIC. The longest edge defaults to 8192 px locally. Progress uses a server-sent event stream.
 
 ## Run it locally
 
@@ -9,7 +11,7 @@ Use two terminals from this directory.
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r backend/requirements.txt
+pip install -r backend/requirements-dev.txt
 cd backend
 uvicorn photodiff.main:app --reload --port 8000
 ```
@@ -38,7 +40,7 @@ Python 3.10 or newer. On Debian, OpenCV's wheel needs `libglib2.0-0`. The browse
 1. Drop an original photo and a comparison photo.
 2. Choose sensitivity (0 finds only strong changes, 100 finds faint ones), noise suppression, whether to ignore lighting, and a working size.
 3. Optionally draw rectangles on the comparison photo for timestamps, borders, or watermarks to ignore.
-4. Compare. The bar follows reading, aligning, exposure matching, finding changes, and preparing images.
+4. Compare. Progress arrives over a server-sent event stream. Balanced and Full show a fast preview first. You can add up to 10 comparison photos.
 5. Inspect the original, the comparison, and the red highlight together. The highlight strength slider fades the red. Arrow keys step through the change list. Zoom and pan stay linked across the three photos. Compare in place skips the warp.
 6. Download the overlay, the heatmap, or a five-page PDF.
 

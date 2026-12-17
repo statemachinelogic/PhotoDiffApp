@@ -98,7 +98,7 @@ main {
 
 .toolbar { display: flex; gap: 8px; padding: 10px; }
 .toolbar button.on { border-color: var(--accent); color: var(--ink); }
-.progress { display: grid; grid-template-columns: 160px 1fr; gap: 10px; align-items: center; padding: 0 12px 8px; font-size: 13px; }
+.progress { display: grid; grid-template-columns: 180px 1fr; gap: 10px; align-items: center; padding: 0 12px 8px; font-size: 13px; }
 .progress div { height: 8px; background: #2a2c32; border-radius: 99px; overflow: hidden; }
 .progress div span { display: block; height: 100%; background: var(--accent); }
 .header-actions, .alignment-row, .strength { display: flex; align-items: center; gap: 8px; }
@@ -168,7 +168,8 @@ main {
 .diffs li span { display: grid; align-content: center; font-size: 12px; color: var(--muted); }
 .report { display: grid; gap: 8px; }
 .report textarea { min-height: 64px; resize: vertical; }
-.downloads { display: flex; gap: 8px; }
+.downloads, .batch { display: flex; gap: 8px; flex-wrap: wrap; }
+.batch { list-style: none; margin: 0 12px 8px; padding: 0; color: var(--muted); font-size: 13px; }
 
 @media (max-width: 980px) {
   .app { height: auto; grid-template-columns: 1fr; grid-template-rows: auto; }

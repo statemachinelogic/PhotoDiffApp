@@ -160,6 +160,8 @@ function Stage({
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const [frame, setFrame] = useState({ width: 0, height: 0 })
   const drag = useRef<{ x: number; y: number; panX: number; panY: number; focusX: number; focusY: number } | null>(null)
+  const pointers = useRef(new Map<number, { x: number; y: number }>())
+  const pinch = useRef<number | null>(null)
   const moved = useRef(false)
   const live = useRef({ shared, fit, natural })
   live.current = { shared, fit, natural }
@@ -280,11 +282,23 @@ function Stage({
       aria-label={label}
       onPointerDown={(event) => {
         moved.current = true
+        pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY })
         const point = shared?.focus ?? { x: natural.width / 2, y: natural.height / 2 }
         drag.current = { x: event.clientX, y: event.clientY, panX: viewPan.x, panY: viewPan.y, focusX: point.x, focusY: point.y }
         event.currentTarget.setPointerCapture(event.pointerId)
       }}
       onPointerMove={(event) => {
+        pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY })
+        if (shared && pointers.current.size >= 2) {
+          const [first, second] = [...pointers.current.values()]
+          const distance = Math.hypot(first.x - second.x, first.y - second.y)
+          if (pinch.current && pinch.current > 0) {
+            shared.moved.current = true
+            shared.setZoom(Math.min(8, Math.max(1, shared.zoom * (distance / pinch.current))))
+          }
+          pinch.current = distance
+          return
+        }
         if (!drag.current) return
         if (shared) {
           shared.moved.current = true
@@ -299,7 +313,9 @@ function Stage({
           y: drag.current.panY + event.clientY - drag.current.y,
         })
       }}
-      onPointerUp={() => {
+      onPointerUp={(event) => {
+        pointers.current.delete(event.pointerId)
+        if (pointers.current.size < 2) pinch.current = null
         drag.current = null
       }}
     >

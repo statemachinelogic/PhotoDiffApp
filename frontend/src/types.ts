@@ -30,7 +30,10 @@ export type Job = {
       inlier_ratio: number
       confidence: number
       message: string
+      transform?: string
     }
+    changed_percent?: number
+    ssim?: number
     working_size: { width: number; height: number }
     source_size: {
       original: { width: number; height: number }

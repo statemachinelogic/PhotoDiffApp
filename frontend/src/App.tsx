@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
-import { cancelJob, createJob, cropUrl, deleteJob, downloadReport, fetchJob, imageUrl, stageLabel } from "./api"
+import { cancelJob, createBatch, createJob, cropUrl, deleteJob, downloadReport, imageUrl, rerunJob, stageLabel, watchJob } from "./api"
 import type { ExcludeRect, Job, Mode } from "./types"
 import { Viewer } from "./Viewer"
 
@@ -13,7 +13,13 @@ export function App() {
   const [working, setWorking] = useState("balanced")
   const [allowUnaligned, setAllowUnaligned] = useState(false)
   const [noise, setNoise] = useState(50)
+  const [edgeTolerance, setEdgeTolerance] = useState(1)
+  const [alignmentMode, setAlignmentMode] = useState("auto")
+  const [highlightStyle, setHighlightStyle] = useState<"wash" | "boxes">("wash")
   const [strength, setStrength] = useState(70)
+  const [extras, setExtras] = useState<File[]>([])
+  const [batch, setBatch] = useState<Job[]>([])
+  const [notes, setNotes] = useState<Record<number, { status: string; comment: string }>>({})
   const [excludeMode, setExcludeMode] = useState(false)
   const [excludeRects, setExcludeRects] = useState<ExcludeRect[]>([])
   const [mode, setMode] = useState<Mode>("side")
@@ -37,13 +43,18 @@ export function App() {
   }, [job])
 
   useEffect(() => {
-    const onHide = () => {
-      const id = jobIdRef.current
-      if (id) navigator.sendBeacon(`/api/jobs/${id}/forget`)
-    }
-    window.addEventListener("pagehide", onHide)
-    return () => window.removeEventListener("pagehide", onHide)
+    const saved = sessionStorage.getItem("photodiff-job")
+    if (!saved) return
+    return watchJob(saved, (current) => {
+      setJob(current)
+      if (current.status === "done" || current.result) setMode("side")
+    })
   }, [])
+
+  useEffect(() => {
+    if (job?.id && job.status !== "cancelled") sessionStorage.setItem("photodiff-job", job.id)
+    else sessionStorage.removeItem("photodiff-job")
+  }, [job])
 
   useEffect(() => {
     fetch("/api/health")
@@ -90,8 +101,11 @@ export function App() {
     if (!file) return
     if (result && !window.confirm("Replacing the original clears the current result. Continue?")) return
     abortRef.current?.abort()
+    const previous = jobIdRef.current
+    if (previous) void deleteJob(previous)
     setOriginal(file)
     setJob(null)
+    setBatch([])
     setNotice(null)
     setSelectedId(null)
   }
@@ -99,14 +113,41 @@ export function App() {
   function chooseComparison(file: File | null) {
     if (!file) return
     abortRef.current?.abort()
+    const previous = jobIdRef.current
+    if (previous) void deleteJob(previous)
     setComparison(file)
     setJob(null)
+    setBatch([])
     setNotice(null)
     setSelectedId(null)
   }
 
-  async function runCompare(alignmentMode: "auto" | "in_place" = "auto") {
+  function settings(mode = alignmentMode) {
+    return { sensitivity, ignoreLighting, working, allowUnaligned, alignmentMode: mode, noise, edgeTolerance, exclude: excludeRects }
+  }
+
+  async function runCompare(mode = alignmentMode) {
     if (!original || !comparison || running) return
+    if (extras.length && mode === alignmentMode) {
+      const previous = jobIdRef.current
+      if (previous) void deleteJob(previous)
+      const created = await createBatch(original, [comparison, ...extras], settings(mode))
+      setBatch(created.jobs)
+      setJob(created.jobs[0] ?? null)
+      for (const item of created.jobs) {
+        watchJob(item.id, (current) => {
+          setBatch((prev) => prev.map((entry) => (entry.id === current.id ? current : entry)))
+          if (current.id === created.jobs[0]?.id) setJob(current)
+        })
+      }
+      return
+    }
+    if (job && job.status === "done" && mode === alignmentMode) {
+      const updated = await rerunJob(job.id, settings(mode))
+      setJob(updated)
+      await follow(job.id, abortRef.current ?? new AbortController())
+      return
+    }
     const previous = jobIdRef.current
     if (previous) void deleteJob(previous)
     setNotice(null)
@@ -118,30 +159,40 @@ export function App() {
       const created = await createJob({
         original,
         comparison,
-        sensitivity,
-        ignoreLighting,
-        working,
-        allowUnaligned,
-        alignmentMode,
-        noise,
-        exclude: excludeRects,
+        ...settings(mode),
       })
       if (abort.signal.aborted) {
         void deleteJob(created.id)
         return
       }
       setJob(created)
-      let current = created
-      while (!abort.signal.aborted && current.status !== "done" && current.status !== "error" && current.status !== "cancelled") {
-        await delay(300)
-        current = await fetchJob(created.id)
-        if (!abort.signal.aborted) setJob(current)
-      }
-      if (current.status === "error") setNotice(current.error?.message ?? "Comparison failed.")
-      if (current.status === "done" || current.result) setMode("side")
+      await follow(created.id, abort)
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Comparison failed.")
     }
+  }
+
+  function follow(id: string, abort: AbortController) {
+    return new Promise<void>((resolve) => {
+      const stop = watchJob(id, (current) => {
+        if (abort.signal.aborted) {
+          stop()
+          resolve()
+          return
+        }
+        setJob(current)
+        if (current.status === "done" || current.result) setMode("side")
+        if (current.status === "error") setNotice(current.error?.message ?? "Comparison failed.")
+        if (current.status === "done" || current.status === "error" || current.status === "cancelled") {
+          stop()
+          resolve()
+        }
+      })
+      abort.signal.addEventListener("abort", () => {
+        stop()
+        resolve()
+      })
+    })
   }
 
   async function stopCompare() {
@@ -167,7 +218,10 @@ export function App() {
     if (!job || job.status !== "done") return
     setSaving(true)
     try {
-      await downloadReport(job.id, report)
+      await downloadReport(job.id, {
+        ...report,
+        notes: Object.entries(notes).map(([id, note]) => ({ id: Number(id), status: note.status, comment: note.comment })),
+      })
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "The report could not be built.")
     } finally {
@@ -210,7 +264,12 @@ export function App() {
           title="Comparison"
           file={comparison}
           inputRef={comparisonInput}
-          onFile={chooseComparison}
+          multiple
+          onFile={(file) => chooseComparison(file)}
+          onFiles={(files) => {
+            chooseComparison(files[0] ?? null)
+            setExtras(files.slice(1))
+          }}
         />
         <label className="field">
           Sensitivity {sensitivity}
@@ -240,6 +299,27 @@ export function App() {
           <input type="range" min={0} max={100} value={noise} onChange={(event) => setNoise(Number(event.target.value))} />
           <span className="hint">Higher hides JPEG grit and tiny specks. Lower keeps faint detail.</span>
         </label>
+        <label className="field">
+          Alignment
+          <select value={alignmentMode} onChange={(event) => setAlignmentMode(event.target.value)}>
+            <option value="auto">Auto</option>
+            <option value="homography">Homography</option>
+            <option value="affine">Affine</option>
+            <option value="translation">Translation</option>
+            <option value="in_place">In place</option>
+          </select>
+        </label>
+        <label className="field">
+          Edge tolerance {edgeTolerance} px
+          <input type="range" min={0} max={3} value={edgeTolerance} onChange={(event) => setEdgeTolerance(Number(event.target.value))} />
+        </label>
+        <label className="field">
+          Highlight style
+          <select value={highlightStyle} onChange={(event) => setHighlightStyle(event.target.value as "wash" | "boxes")}>
+            <option value="wash">Red wash</option>
+            <option value="boxes">Boxes only</option>
+          </select>
+        </label>
         <label className="check">
           <input type="checkbox" checked={allowUnaligned} onChange={(event) => setAllowUnaligned(event.target.checked)} />
           Compare even if alignment fails
@@ -266,7 +346,7 @@ export function App() {
             ))}
           </ul>
         )}
-        <p className="hint">Ctrl+O original, Ctrl+Shift+O comparison, Ctrl+Enter compare.</p>
+        <p className="hint">Boxes drawn before the first compare are applied after alignment. Ctrl+O original, Ctrl+Shift+O comparison, Ctrl+Enter compare. Arrow keys step through changes.</p>
       </aside>
       <main>
         <div className="toolbar">
@@ -277,18 +357,27 @@ export function App() {
           ))}
         </div>
         {running && (
-          <div className="progress" role="status">
+          <div className="progress" role="status" aria-live="polite">
             <span>{stageLabel(job?.stage ?? "queued")}</span>
             <div><span style={{ width: `${job?.percent ?? 0}%` }} /></div>
           </div>
         )}
         {notice && <p className="banner">{notice}</p>}
-        {result?.alignment.message && <p className="banner quiet">{result.alignment.message}</p>}
         {result?.resized && <p className="banner quiet">Shown at the working size, which is smaller than the file.</p>}
         {result?.truncated && <p className="banner quiet">Showing the 300 largest changes.</p>}
+        {batch.length > 1 && (
+          <ul className="batch">
+            {batch.map((item, index) => (
+              <li key={item.id}>
+                Comparison {index + 1}: {item.result?.alignment.message ?? item.status}
+                {item.result ? ` · ${item.result.differences.length} changes` : ""}
+              </li>
+            ))}
+          </ul>
+        )}
         {result && (
           <div className="alignment-row">
-            <p className="alignment">{result.alignment.message}{result.preview ? " Preview is showing while the full size finishes." : ""}</p>
+            <p className="alignment">{result.alignment.message}{result.alignment.transform ? ` (${result.alignment.transform})` : ""}{result.preview ? " Preview is showing while the full size finishes." : ""} {typeof result.changed_percent === "number" ? `${Math.round(result.changed_percent * 1000) / 10}% changed.` : ""} {typeof result.ssim === "number" ? `Similarity ${result.ssim.toFixed(3)}.` : ""}</p>
             <button type="button" disabled={running || !original || !comparison} onClick={() => void runCompare("in_place")}>
               Compare in place
             </button>
@@ -306,7 +395,7 @@ export function App() {
           comparisonUrl={serverComparison}
           overlayUrl={overlay}
           heatmapUrl={heatmap}
-          regions={regions}
+          regions={regions.filter((region) => notes[region.id]?.status !== "ignore")}
           selectedId={selectedId}
           onSelect={(id) => {
             setSelectedId(id)
@@ -314,12 +403,12 @@ export function App() {
             setExcludeMode(false)
           }}
           excludeMode={excludeMode}
-          excludeSourceUrl={comparisonUrl}
+          excludeSourceUrl={result ? serverComparison : comparisonUrl}
           excludeRects={excludeRects}
           onExcludeRects={(rects) =>
-            setExcludeRects(rects.map((rect) => ({ ...rect, id: rect.id === "draft" ? crypto.randomUUID() : rect.id })))
+            setExcludeRects(rects.map((rect) => ({ ...rect, id: rect.id === "draft" ? newId() : rect.id })))
           }
-          strength={strength}
+          strength={highlightStyle === "boxes" ? 0 : strength}
         />
       </main>
       <aside className="diffs">
@@ -333,6 +422,15 @@ export function App() {
                 <span>
                   <strong>#{region.id + 1}</strong>
                   <span>{region.width}×{region.height} · {region.score.toFixed(2)}</span>
+                  <select
+                    value={notes[region.id]?.status ?? "open"}
+                    onClick={(event) => event.stopPropagation()}
+                    onChange={(event) => setNotes({ ...notes, [region.id]: { status: event.target.value, comment: notes[region.id]?.comment ?? "" } })}
+                  >
+                    <option value="open">Open</option>
+                    <option value="confirmed">Confirmed</option>
+                    <option value="ignore">Ignore</option>
+                  </select>
                 </span>
               </button>
             </li>
@@ -353,8 +451,11 @@ export function App() {
           <button type="submit" disabled={job?.status !== "done" || saving}>{saving ? "Saving" : "Download PDF"}</button>
           {job?.status === "done" && (
             <div className="downloads">
-              <a href={imageUrl(job.id, "overlay")} download="overlay.webp">Overlay</a>
-              <a href={imageUrl(job.id, "heatmap")} download="heatmap.webp">Heatmap</a>
+              <a href={imageUrl(job.id, "overlay", version)} download="overlay.webp">Overlay</a>
+              <a href={imageUrl(job.id, "heatmap", version)} download="heatmap.webp">Heatmap</a>
+              <a href={`/api/jobs/${job.id}/changes.csv`}>CSV</a>
+              <a href={`/api/jobs/${job.id}/changes.json`}>JSON</a>
+              <a href={`/api/jobs/${job.id}/export.zip`}>ZIP</a>
             </div>
           )}
         </form>
@@ -363,16 +464,25 @@ export function App() {
   )
 }
 
+function newId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID()
+  return `id-${Date.now()}-${Math.random().toString(16).slice(2)}`
+}
+
 function DropZone({
   title,
   file,
   inputRef,
   onFile,
+  onFiles,
+  multiple = false,
 }: {
   title: string
   file: File | null
   inputRef: RefObject<HTMLInputElement>
   onFile: (file: File | null) => void
+  onFiles?: (files: File[]) => void
+  multiple?: boolean
 }) {
   return (
     <label
@@ -380,7 +490,9 @@ function DropZone({
       onDragOver={(event) => event.preventDefault()}
       onDrop={(event) => {
         event.preventDefault()
-        onFile(event.dataTransfer.files?.[0] ?? null)
+        const files = Array.from(event.dataTransfer.files ?? [])
+        if (onFiles) onFiles(files)
+        else onFile(files[0] ?? null)
       }}
     >
       <span>{title}</span>
@@ -388,8 +500,13 @@ function DropZone({
       <input
         ref={inputRef}
         type="file"
-        accept="image/png,image/jpeg,image/webp,image/bmp"
-        onChange={(event) => onFile(event.target.files?.[0] ?? null)}
+        accept="image/png,image/jpeg,image/webp,image/bmp,image/heic,image/heif,.heic,.heif"
+        multiple={multiple}
+        onChange={(event) => {
+          const files = Array.from(event.target.files ?? [])
+          if (onFiles) onFiles(files)
+          else onFile(files[0] ?? null)
+        }}
       />
     </label>
   )
@@ -409,6 +526,3 @@ function useObjectUrl(file: File | null): string | null {
   return url
 }
 
-function delay(ms: number) {
-  return new Promise((resolve) => window.setTimeout(resolve, ms))
-}

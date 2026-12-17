@@ -36,6 +36,7 @@ class Settings:
     allow_unaligned: bool = False
     alignment_mode: str = "auto"
     noise: int = 50
+    edge_tolerance: int = 1
     exclude: list[tuple[float, float, float, float]] = field(default_factory=list)
     max_bytes: int = 25 * 1024 * 1024
     max_edge: int = 12000
@@ -53,6 +54,7 @@ class Alignment:
     inlier_ratio: float
     confidence: float
     message: str
+    transform: str = ""
 
 
 @dataclass
@@ -81,25 +83,51 @@ class CompareResult:
     overlay_rgb: np.ndarray
     heatmap_rgb: np.ndarray
     crops: dict[int, np.ndarray]
+    changed_percent: float = 0.0
+    ssim: float = 1.0
+
+
+ALLOWED_FORMATS = {"JPEG", "PNG", "WEBP", "BMP", "HEIF"}
+HEIF_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"}
+
+
+def _heif_brand(data: bytes) -> bytes | None:
+    if len(data) < 12 or data[4:8] != b"ftyp":
+        return None
+    return data[8:12]
+
+
+def _register_heif() -> bool:
+    try:
+        from pillow_heif import register_heif_opener
+    except ImportError:
+        return False
+    register_heif_opener()
+    return True
 
 
 def decode_image(data: bytes, settings: Settings) -> np.ndarray:
     """Return an upright RGB array, or raise ImageRejected."""
     if not data or len(data) > settings.max_bytes:
         raise ImageRejected("file is empty or larger than the upload limit")
+    brand = _heif_brand(data)
+    if brand is not None and brand not in HEIF_BRANDS:
+        raise ImageRejected("Use a JPEG, PNG, WEBP, BMP, or HEIC image.")
+    if brand in HEIF_BRANDS and not _register_heif():
+        raise ImageRejected("HEIC support is not installed.")
     try:
         with Image.open(io.BytesIO(data)) as image:
             image.seek(0)
-            upright = ImageOps.exif_transpose(image)
-            rgb = upright.convert("RGB")
-            width, height = rgb.size
+            fmt = (image.format or "").upper()
+            if fmt not in ALLOWED_FORMATS:
+                raise ImageRejected("Use a JPEG, PNG, WEBP, BMP, or HEIC image.")
+            width, height = image.size
             if width < 2 or height < 2:
                 raise ImageRejected("image is too small")
-            if max(width, height) > settings.max_edge:
+            if max(width, height) > settings.max_edge or width * height > Image.MAX_IMAGE_PIXELS:
                 raise ImageRejected("image dimensions exceed the limit")
-            if width * height > Image.MAX_IMAGE_PIXELS:
-                raise ImageRejected("image has too many pixels")
-            return np.asarray(rgb, dtype=np.uint8)
+            upright = ImageOps.exif_transpose(image)
+            return np.asarray(upright.convert("RGB"), dtype=np.uint8)
     except ImageRejected:
         raise
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
@@ -137,7 +165,7 @@ def compare(
     if settings.alignment_mode == "in_place":
         aligned, valid, alignment = _in_place(original_work, comparison_work)
     else:
-        aligned, valid, alignment = _align(original_work, comparison_work)
+        aligned, valid, alignment = _align(original_work, comparison_work, settings.alignment_mode)
     if not alignment.applied:
         if not settings.allow_unaligned:
             blank = np.zeros_like(original_work)
@@ -175,6 +203,7 @@ def compare(
     overlay = _overlay(aligned, mask)
     heatmap = _heatmap(lightness, valid)
     crops = _crops(overlay, regions)
+    changed_percent, score = _summary_scores(original_work, aligned, mask, valid)
     report("done", 100)
     return CompareResult(
         alignment=alignment,
@@ -190,6 +219,8 @@ def compare(
         overlay_rgb=overlay,
         heatmap_rgb=heatmap,
         crops=crops,
+        changed_percent=changed_percent,
+        ssim=score,
     )
 
 
@@ -232,13 +263,13 @@ def _aspect(rgb: np.ndarray) -> float:
     return width / height
 
 
-def _align(original: np.ndarray, comparison: np.ndarray):
+def _align(original: np.ndarray, comparison: np.ndarray, mode: str = "auto"):
     """Pick the warp that leaves the smallest lighting-normalized residual."""
     message = "These could not be lined up."
     failed = Alignment("none", False, 0, 0.0, 0.0, message)
     candidates: list[tuple[float, np.ndarray, np.ndarray, Alignment]] = []
 
-    if original.shape == comparison.shape:
+    if mode == "auto" and original.shape == comparison.shape:
         valid = cv2.erode(np.full(original.shape[:2], 255, np.uint8), np.ones((3, 3), np.uint8), iterations=1)
         identity = Alignment("identity", True, 0, 1.0, 1.0, "")
         candidates.append((_residual(original, comparison, valid), comparison.copy(), valid, identity))
@@ -246,35 +277,36 @@ def _align(original: np.ndarray, comparison: np.ndarray):
     orig_small = _resize_long_edge(original, ALIGN_EDGE)
     comp_small = _resize_long_edge(comparison, ALIGN_EDGE)
     feature = _feature_homography(_gray(orig_small), _gray(comp_small))
-    if feature is not None:
+    if feature is not None and mode in {"auto", "homography"}:
         name, homography, inliers, ratio = feature
         homography = _scale_homography(homography, orig_small, original, comp_small, comparison)
         aligned, valid = _warp_perspective(comparison, homography, original.shape)
         if _valid_fraction(valid) >= 0.4:
-            info = Alignment(name, True, inliers, ratio, ratio, "These were lined up.")
+            info = Alignment(name, True, inliers, ratio, ratio, "These were lined up.", "homography")
             candidates.append((_residual(original, aligned, valid), aligned, valid, info))
 
-    if abs(_aspect(original) - _aspect(comparison)) <= 0.02:
+    if mode in {"auto", "affine", "translation"} and abs(_aspect(original) - _aspect(comparison)) <= 0.02:
         matched = cv2.resize(
             comp_small,
             (orig_small.shape[1], orig_small.shape[0]),
             interpolation=cv2.INTER_AREA,
         )
         ecc = _ecc_affine(_gray(orig_small), _gray(matched))
-        if ecc is not None and ecc[0] >= 0.8:
+        if mode in {"auto", "affine"} and ecc is not None and ecc[0] >= 0.8:
             confidence, warp = ecc
             warp = _scale_affine(warp, orig_small, original, comparison)
             aligned, valid = _warp_affine(comparison, warp, original.shape)
             if _valid_fraction(valid) >= 0.4:
-                info = Alignment("ecc", True, 0, 0.0, confidence, "These were lined up.")
+                info = Alignment("ecc", True, 0, 0.0, confidence, "These were lined up.", "affine")
                 candidates.append((_residual(original, aligned, valid), aligned, valid, info))
         phase = _phase_shift(_gray(orig_small), _gray(matched))
-        if phase is not None and phase[0] >= 0.25:
+        if mode in {"auto", "translation"} and phase is not None and phase[0] >= 0.25:
             confidence, shift = phase
             warp = _scale_translation(shift, orig_small, original, comparison)
             aligned, valid = _warp_affine(comparison, warp, original.shape)
             if _valid_fraction(valid) >= 0.4:
-                info = Alignment("phase", True, 0, 0.0, confidence, "These were lined up.")
+                shift_text = f"shift {warp[0, 2]:.0f} px, {warp[1, 2]:.0f} px"
+                info = Alignment("phase", True, 0, 0.0, confidence, "These were lined up.", shift_text)
                 candidates.append((_residual(original, aligned, valid), aligned, valid, info))
 
     if not candidates:
@@ -290,7 +322,7 @@ def _align(original: np.ndarray, comparison: np.ndarray):
         scored = [item for item in candidates if item[3].method == "identity"]
     score, aligned, valid, info = min(scored, key=lambda item: item[0])
     if info.method == "identity":
-        info = Alignment("identity", True, 0, 1.0, 1.0, "These already share a frame.")
+        info = Alignment("identity", True, 0, 1.0, 1.0, "These already share a frame.", "in place")
     return aligned, valid, info
 
 
@@ -441,7 +473,7 @@ def _valid_fraction(valid: np.ndarray) -> float:
 def _in_place(original: np.ndarray, comparison: np.ndarray):
     if original.shape[:2] == comparison.shape[:2]:
         valid = cv2.erode(np.full(original.shape[:2], 255, np.uint8), np.ones((3, 3), np.uint8), iterations=1)
-        return comparison.copy(), valid, Alignment("identity", True, 0, 1.0, 1.0, "Compared in place.")
+        return comparison.copy(), valid, Alignment("identity", True, 0, 1.0, 1.0, "Compared in place.", "in place")
     aligned, valid = _letterbox(comparison, original.shape[0], original.shape[1])
     return aligned, valid, Alignment("none", False, 0, 0.0, 0.0, "Compared in place. The frames are different sizes.")
 
@@ -522,6 +554,10 @@ def _difference_mask(original, aligned, valid, settings: Settings):
     _apply_exclude(mask, settings.exclude)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    tolerance = min(3, max(0, int(settings.edge_tolerance)))
+    if tolerance:
+        halo = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tolerance * 2 + 1, tolerance * 2 + 1))
+        mask = cv2.erode(mask, halo)
     return mask, lightness
 
 
@@ -558,6 +594,26 @@ def _regions(mask: np.ndarray, lightness: np.ndarray, settings: Settings):
     for index, region in enumerate(found):
         region.id = index
     return found, truncated
+
+
+def _summary_scores(original: np.ndarray, aligned: np.ndarray, mask: np.ndarray, valid: np.ndarray):
+    usable = int(np.count_nonzero(valid >= 128)) or 1
+    changed = float(np.count_nonzero((mask > 0) & (valid >= 128))) / usable
+    gray_a = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY).astype(np.float64)
+    gray_b = cv2.cvtColor(aligned, cv2.COLOR_RGB2GRAY).astype(np.float64)
+    gray_a = gray_a[valid >= 128]
+    gray_b = gray_b[valid >= 128]
+    if gray_a.size == 0:
+        return round(changed, 4), 1.0
+    c1 = (0.01 * 255) ** 2
+    c2 = (0.03 * 255) ** 2
+    mu_a = gray_a.mean()
+    mu_b = gray_b.mean()
+    var_a = gray_a.var()
+    var_b = gray_b.var()
+    cov = ((gray_a - mu_a) * (gray_b - mu_b)).mean()
+    score = ((2 * mu_a * mu_b + c1) * (2 * cov + c2)) / ((mu_a ** 2 + mu_b ** 2 + c1) * (var_a + var_b + c2))
+    return round(changed, 4), round(float(score), 4)
 
 
 def _overlay(aligned: np.ndarray, mask: np.ndarray) -> np.ndarray:
