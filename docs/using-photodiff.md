@@ -1,6 +1,6 @@
 # Using PhotoDiff
 
-Open the app, drop two photos, and press Compare. The original stays on the left side of the review. The comparison and the red highlight sit with it. Zoom and pan stay linked across the three photos. The center of the top banner has Help, which opens this guide in the app, a link to the source repository on GitHub, and a link to the State Machine Logic homepage.
+Open the app, drop two photos, and press Compare under the two photo boxes. The original stays on the left side of the review. The comparison and the red highlight sit with it. Zoom and pan stay linked across the three photos. The center of the top banner has Help, which opens this guide in the app, a link to the source repository on GitHub, and a link to the State Machine Logic homepage.
 
 ## Photos
 

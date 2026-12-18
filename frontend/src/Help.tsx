@@ -26,8 +26,7 @@ export function Help() {
           <ol>
             <li>Drop an original photo, or browse for one. JPEG, PNG, WEBP, BMP, and HEIC are accepted.</li>
             <li>Drop the comparison the same way. You can add extra comparison photos: 4 in total locally, 3 on the public site. Each one is listed under the review. Choose a row to open it.</li>
-            <li>Set sensitivity, noise, lighting, working size, and alignment if you want to change the defaults.</li>
-            <li>Press Compare. Balanced and Full show a fast preview, then the full result.</li>
+            <li>Press Compare, directly under the two photos. Balanced and Full show a fast preview, then the full result. Sensitivity, noise, lighting, working size, and alignment sit below the button when you want a different result.</li>
           </ol>
           <p>
             A local photo can be up to 25 MB, with a longest edge of 8192 px. The public site allows 8 MB and 4096 px. Larger photos that are still under the edge limit are reduced to the working size.
