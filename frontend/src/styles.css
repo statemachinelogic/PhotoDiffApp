@@ -105,9 +105,14 @@ main {
   margin-bottom: 10px;
   background: transparent;
   color: inherit;
-  border: 1px dashed var(--line);
+  border: 1px dashed #5c6370;
   text-align: left;
   font-weight: 500;
+  cursor: pointer;
+}
+.drop:hover {
+  border: 1px solid var(--accent);
+  background: #23262e;
 }
 .drop strong { font-size: 13px; overflow-wrap: anywhere; }
 .drop input { display: none; }

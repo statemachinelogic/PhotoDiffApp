@@ -24,7 +24,7 @@ export function Help() {
         <section>
           <h2>Compare</h2>
           <ol>
-            <li>Drop an original photo, or browse for one. JPEG, PNG, WEBP, BMP, and HEIC are accepted.</li>
+            <li>Click the Original box to browse, or drop a photo on it. JPEG, PNG, WEBP, BMP, and HEIC are accepted.</li>
             <li>Drop the comparison the same way. You can add extra comparison photos: 4 in total locally, 3 on the public site. Each one is listed under the review. Choose a row to open it.</li>
             <li>Press Compare, directly under the two photos. Balanced and Full show a fast preview, then the full result. Sensitivity, noise, lighting, working size, and alignment sit below the button when you want a different result.</li>
           </ol>
