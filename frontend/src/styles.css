@@ -144,12 +144,21 @@ main {
 .compare-actions, .alignment-row, .strength { display: flex; align-items: center; gap: 8px; }
 .compare-actions { margin: 0 0 14px; }
 .compare-actions .primary { flex: 1; }
-.compare-actions button, .alignment-row button, .quiet-button {
+.compare-actions button:not(.primary), .alignment-row button {
   background: transparent;
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 8px 12px;
   color: var(--muted);
+}
+.quiet-button {
+  width: 100%;
+  background: var(--accent);
+  color: var(--ink);
+  border: 0;
+  border-radius: 8px;
+  padding: 10px 16px;
+  font-weight: 600;
 }
 .alignment-row, .strength { margin: 0 12px 8px; }
 .strength { font-size: 13px; color: var(--muted); }
