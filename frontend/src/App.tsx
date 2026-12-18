@@ -280,16 +280,6 @@ export function App() {
             State Machine Logic
           </a>
         </div>
-        <div className="header-actions">
-          {running && (
-            <button type="button" onClick={() => void stopCompare()}>
-              Cancel
-            </button>
-          )}
-          <button className="primary" disabled={running || !((original && comparison) || job?.status === "done")} onClick={() => void runCompare()}>
-            {running ? "Comparing" : "Compare"}
-          </button>
-        </div>
       </header>
       {help ? <Help /> : <>
       <aside className="side">
@@ -310,6 +300,16 @@ export function App() {
             setExtras(files.slice(1, maxBatch))
           }}
         />
+        <div className="compare-actions">
+          <button className="primary" disabled={running || !((original && comparison) || job?.status === "done")} onClick={() => void runCompare()}>
+            {running ? "Comparing" : "Compare"}
+          </button>
+          {running && (
+            <button type="button" onClick={() => void stopCompare()}>
+              Cancel
+            </button>
+          )}
+        </div>
         <label className="field">
           Sensitivity {sensitivity}
           <input
