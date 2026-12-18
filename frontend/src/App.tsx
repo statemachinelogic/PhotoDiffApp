@@ -547,7 +547,7 @@ function DropZone({
       }}
     >
       <span>{title}</span>
-      <strong>{file ? file.name : "Drop a photo or browse"}</strong>
+      <strong>{file ? file.name : "Click to browse, or drop a photo"}</strong>
       <span className="hint">JPEG, PNG, WEBP, BMP, or HEIC</span>
       <input
         ref={inputRef}

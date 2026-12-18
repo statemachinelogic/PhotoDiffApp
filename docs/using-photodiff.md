@@ -4,7 +4,7 @@ Open the app, drop two photos, and press Compare under the two photo boxes. The 
 
 ## Photos
 
-Drop a photo or browse for one. JPEG, PNG, WEBP, BMP, and HEIC are accepted.
+Click a photo box to browse, or drop a photo on it. JPEG, PNG, WEBP, BMP, and HEIC are accepted.
 
 The comparison box can take more than one file. Locally that is the main comparison plus up to 3 more, 4 in total. A public host accepts 3 in total. Each extra comparison is listed under the review. Choose a row to open that result. Only one comparison is on screen at a time.
 
