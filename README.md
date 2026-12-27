@@ -4,6 +4,8 @@ PhotoDiff compares two photos in the browser. A Python service lines the compari
 
 Accepted photos are JPEG, PNG, WEBP, BMP, and HEIC.
 
+A live version of the app is hosted at https://photodiff.statemachinelogicllc.com.
+
 - [Using PhotoDiff](docs/using-photodiff.md) explains the screen, the settings, and what happens to the photos.
 - [Running behind a proxy](docs/running-behind-a-proxy.md) is for a later public host. This repository does not deploy anything.
 
